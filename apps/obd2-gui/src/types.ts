@@ -14,6 +14,8 @@ export interface ModuleScan {
 }
 
 export interface DtcSnapshot {
+  lifecycle: "stored" | "pending" | "permanent";
+  status_flags: string[];
   code: string;
   module: string;
   status: string;

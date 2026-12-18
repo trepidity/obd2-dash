@@ -92,6 +92,7 @@ impl DtcService {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiagnosticScanResult {
     Codes(usize),
+    Partial(usize, String),
     Empty,
     NoData,
     Unsupported(String),
@@ -378,7 +379,12 @@ impl DomainState {
                 if dtcs != self.stored_dtcs {
                     if dtcs.is_empty() {
                         if !self.stored_dtcs.is_empty() {
-                            self.push_alert_history("DTCs cleared".to_string());
+                            let message = if dtc_scan_complete(&self.diagnostic_scan) {
+                                "Vehicle reported no diagnostic codes"
+                            } else {
+                                "Earlier codes absent from responding modules. Fault scan incomplete."
+                            };
+                            self.push_alert_history(message.to_string());
                         }
                     } else {
                         for dtc in &dtcs {

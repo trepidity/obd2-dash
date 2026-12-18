@@ -1131,7 +1131,7 @@ pub(crate) fn render_full_dtcs(
     let mut lines: Vec<Line> = Vec::new();
 
     let entries = &state.domain.diagnostic_scan;
-    if entries.is_empty() && dtcs.is_empty() {
+    if entries.is_empty() && !state.domain.recording.is_replaying() {
         lines.push(Line::from(Span::styled(
             " Waiting for vehicle fault scan",
             Style::default().fg(Color::DarkGray),

@@ -610,6 +610,8 @@ fn enhanced_description(reading: &EnhancedReading) -> String {
     }
 }
 
+pub(crate) const FRAME_LOADING: &str = "Freeze-Frame: loading...";
+
 pub fn build_popup(panel_index: usize, item_index: usize, state: &AppState) -> Option<PopupState> {
     let kind = panel_kind_for_index(panel_index)?;
     let items = panel_items(kind, state);
@@ -712,7 +714,7 @@ pub fn build_popup(panel_index: usize, item_index: usize, state: &AppState) -> O
             // Freeze-frame data (on-demand, may still be loading)
             if state.domain.freeze_frame_pending {
                 lines.push(String::new());
-                lines.push("Freeze-Frame: loading...".to_string());
+                lines.push(FRAME_LOADING.to_string());
             } else if let Some(ref ff) = state.domain.freeze_frame_data {
                 if ff.dtc_code == *code {
                     lines.push(String::new());

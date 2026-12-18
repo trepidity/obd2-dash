@@ -391,7 +391,15 @@ where
         self.snapshot.connection = ConnectionMetadata::default();
         self.snapshot.adapter_voltage = None;
         self.snapshot.signals = std::sync::Arc::new(Default::default());
-        self.snapshot.diagnostic = std::sync::Arc::new(DiagnosticResult::default());
+        // Keep an interrupted scan visible throughout reconnect. Only reuse
+        // vehicle data after the new session has confirmed the same VIN.
+        if self.snapshot.diagnostic.completed {
+            let previous = std::sync::Arc::make_mut(&mut self.snapshot.diagnostic);
+            previous.completed = false;
+            previous.dtc_issue.get_or_insert_with(|| {
+                "Adapter connection interrupted. Codes are from the previous connection.".into()
+            });
+        }
         self.snapshot.sample_at = None;
         self.telemetry_started_at = None;
         self.cycle = 0;
@@ -438,6 +446,9 @@ where
             ),
             (None, None, None) => (observed_identity, None),
         };
+        if identity.vin.is_none() || identity.vin != self.vin {
+            self.snapshot.diagnostic = Default::default();
+        }
         self.snapshot.connection.vin = identity.vin.clone();
         self.snapshot.connection.vin_source = vin_source;
         let Some(vin) = identity.vin.clone() else {
@@ -839,8 +850,10 @@ where
 
     async fn run_diagnostic(&mut self) -> Result<()> {
         let mut diagnostic = DiagnosticResult::default();
-        self.snapshot.diagnostic = Default::default();
-        let result = self.run_diagnostic_pass(&mut diagnostic).await;
+        let mut confirmed = BTreeSet::new();
+        let result = self
+            .run_diagnostic_pass(&mut diagnostic, &mut confirmed)
+            .await;
         if matches!(self.snapshot.mode, ModeState::ShuttingDown) {
             return result;
         }
@@ -855,6 +868,41 @@ where
         } else if self.foreground_cancel_requested {
             diagnostic.dtc_issue = Some("Diagnostic scan cancelled before it finished.".into());
         }
+        // Retain only unconfirmed scopes. Never use old codes to schedule
+        // freeze-frame work or replay previously recorded evidence.
+        let previous = &self.snapshot.diagnostic;
+        for old in &previous.standard_dtcs {
+            if !confirmed.contains(&(old.key.status, old.key.module.clone()))
+                && !diagnostic
+                    .standard_dtcs
+                    .iter()
+                    .any(|dtc| dtc.key == old.key)
+            {
+                diagnostic.standard_dtcs.push(old.clone());
+                diagnostic.dtc_issue.get_or_insert_with(|| {
+                    "Vehicle did not confirm all previous fault readings.".into()
+                });
+            }
+        }
+        for old in &previous.profile_dtcs {
+            let refreshed = diagnostic.profile_evidence.iter().any(|e| {
+                e.error.is_none()
+                    && old.key.module.as_deref() == Some(e.module.as_str())
+                    && matches!(&old.origin, super::snapshot::DiagnosticDtcOrigin::Profile { profile_id, service_id: Some(id) }
+                        if profile_id == &e.profile_id && *id == e.service_id)
+            });
+            if !refreshed
+                && !diagnostic
+                    .profile_dtcs
+                    .iter()
+                    .any(|dtc| dtc.key == old.key && dtc.origin == old.origin)
+            {
+                diagnostic.profile_dtcs.push(old.clone());
+                diagnostic.dtc_issue.get_or_insert_with(|| {
+                    "Vehicle did not confirm all previous manufacturer codes.".into()
+                });
+            }
+        }
         self.snapshot.diagnostic = std::sync::Arc::new(diagnostic);
         if result.is_ok() {
             self.finish_foreground();
@@ -864,7 +912,11 @@ where
         result
     }
 
-    async fn run_diagnostic_pass(&mut self, diagnostic: &mut DiagnosticResult) -> Result<()> {
+    async fn run_diagnostic_pass(
+        &mut self,
+        diagnostic: &mut DiagnosticResult,
+        confirmed: &mut BTreeSet<(super::snapshot::DiagnosticDtcStatus, Option<String>)>,
+    ) -> Result<()> {
         let (protocol, session_fuel, modules) = {
             let session = self
                 .session
@@ -979,6 +1031,13 @@ where
             };
             let result = result?;
             self.record_diagnostic_outcome(request, &result, &modules);
+            if matches!(result, StepResult::Faults(_, None)) {
+                let status = obd2_core::protocol::dtc::DtcStatus::for_service(request.service)?;
+                confirmed.insert((
+                    status.into(),
+                    super::diagnostic::module_for_request(request, &modules),
+                ));
+            }
             diagnostic.record_standard_result(request, result, &modules);
         }
         if !profile_dtc_ran {
@@ -1009,7 +1068,11 @@ where
             let result = result?;
             // Profile DTC services share phase one but own their
             // routing inside ProfileRuntime.
-            diagnostic.record_profile_dtcs(selected.profile_id().as_str(), result.dtcs);
+            diagnostic.record_profile_dtcs(
+                selected.profile_id().as_str(),
+                result.evidence.first().map(|e| e.service_id),
+                result.dtcs,
+            );
             if let Some(evidence) = result.evidence.first() {
                 if let StepResult::StepError { kind, detail } = &result.result {
                     diagnostic.note_dtc_failure(
@@ -1036,7 +1099,11 @@ where
     }
 
     async fn run_freeze_frames(&mut self, diagnostic: &mut DiagnosticResult) -> Result<()> {
-        if self.diagnostic_stopped() || diagnostic.standard_dtcs.is_empty() {
+        let eligible = |dtc: &super::snapshot::DiagnosticDtc| {
+            dtc.key.status == super::snapshot::DiagnosticDtcStatus::Stored
+                && dtc.key.module.is_none()
+        };
+        if self.diagnostic_stopped() || !diagnostic.standard_dtcs.iter().any(eligible) {
             return Ok(());
         }
         let session = self
@@ -1055,13 +1122,10 @@ where
         // A broadcast frame cannot identify an addressed module. Never attach
         // it to pending/permanent faults or other ECUs with the same code.
         let work = diagnostic
-            .freeze_frame_work(session.spec())
-            .into_iter()
-            .find(|work| {
-                work.dtc.code == cause.code
-                    && work.dtc.status == super::snapshot::DiagnosticDtcStatus::Stored
-                    && work.dtc.module.is_none()
-            });
+            .standard_dtcs
+            .iter()
+            .find(|dtc| eligible(dtc) && dtc.key.code == cause.code)
+            .map(|dtc| DiagnosticResult::frame_for(&dtc.key, session.spec()));
         if let Some(work) = work {
             for pid in &work.pids {
                 self.process_control_boundary().await?;
@@ -1246,7 +1310,7 @@ where
         self.capabilities.insert(key.clone(), outcome);
         if let Some(persistence) = self.persistence.as_mut() {
             let error_code = match result {
-                StepResult::Data(_) | StepResult::Faults(_) => None,
+                StepResult::Data(_) | StepResult::Faults(..) => None,
                 StepResult::StepError {
                     kind: StepErrorKind::NoData,
                     ..

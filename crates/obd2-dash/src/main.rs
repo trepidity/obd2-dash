@@ -1425,7 +1425,14 @@ fn handle_key(state: &mut AppState, key: crossterm::event::KeyEvent, dtc_scenari
                         // Check if this is a DTC popup — if so, request freeze-frame
                         if let Some(slot) = state.dashboard_config.widget_at(widget_idx) {
                             if slot.kind == widget::WidgetKind::DtcPanel {
-                                if let Some(dtc) = state.domain.stored_dtcs.get(item_idx) {
+                                state.domain.freeze_frame_data = None;
+                                state.domain.freeze_frame_pending = false;
+                                if let Some(dtc) =
+                                    state.domain.stored_dtcs.get(item_idx).filter(|dtc| {
+                                        dtc.status == obd2_core::protocol::dtc::DtcStatus::Stored
+                                            && dtc.source_module.is_none()
+                                    })
+                                {
                                     let correlated_pids = vec![
                                         Pid::ENGINE_RPM,
                                         Pid::VEHICLE_SPEED,
@@ -1436,9 +1443,7 @@ fn handle_key(state: &mut AppState, key: crossterm::event::KeyEvent, dtc_scenari
                                         Pid::THROTTLE_POSITION,
                                         Pid::MAF,
                                     ];
-                                    state.domain.freeze_frame_pending = true;
-                                    state.domain.freeze_frame_data = None;
-                                    state.send_diagnostic(
+                                    state.domain.freeze_frame_pending = state.send_diagnostic(
                                         app::DiagnosticCommand::FetchFreezeFrame {
                                             dtc_code: dtc.code.clone(),
                                             pids: correlated_pids,

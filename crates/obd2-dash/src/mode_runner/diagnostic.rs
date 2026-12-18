@@ -117,7 +117,7 @@ pub struct DiagnosticExecution {
 /// only transport loss aborts, via the outer `Err`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StepResult {
-    Faults(Vec<StandardDtc>),
+    Faults(Vec<StandardDtc>, Option<String>),
     Data(Vec<u8>),
     StepError { kind: StepErrorKind, detail: String },
 }
@@ -298,7 +298,10 @@ fn severity_label(severity: Severity) -> &'static str {
     }
 }
 
-fn module_for_request(request: DiagnosticRequest, modules: &[ModuleId]) -> Option<String> {
+pub(super) fn module_for_request(
+    request: DiagnosticRequest,
+    modules: &[ModuleId],
+) -> Option<String> {
     match request.target {
         RequestTarget::Module(index) => modules.get(index).map(|module| module.0.clone()),
         RequestTarget::Broadcast | RequestTarget::DiscoveredModules => None,
@@ -344,7 +347,11 @@ fn standard_snapshot(StandardDtc { dtc, raw }: StandardDtc) -> DiagnosticDtc {
     }
 }
 
-fn profile_dtc_to_snapshot(profile_id: &str, dtc: crate::profiles::DecodedDtc) -> DiagnosticDtc {
+fn profile_dtc_to_snapshot(
+    profile_id: &str,
+    service_id: Option<u8>,
+    dtc: crate::profiles::DecodedDtc,
+) -> DiagnosticDtc {
     DiagnosticDtc {
         key: DiagnosticDtcKey {
             code: dtc.code,
@@ -353,6 +360,7 @@ fn profile_dtc_to_snapshot(profile_id: &str, dtc: crate::profiles::DecodedDtc) -
         },
         origin: DiagnosticDtcOrigin::Profile {
             profile_id: profile_id.to_owned(),
+            service_id,
         },
         description: None,
         notes: dtc.notes,
@@ -375,9 +383,15 @@ impl DiagnosticResult {
             return;
         }
         match result {
-            StepResult::Faults(records) => self
-                .standard_dtcs
-                .extend(records.into_iter().map(standard_snapshot)),
+            StepResult::Faults(records, issue) => {
+                if let Some(detail) = issue {
+                    let module =
+                        module_for_request(request, modules).unwrap_or_else(|| "broadcast".into());
+                    self.note_dtc_failure(request.service, &module, StepErrorKind::Other, &detail);
+                }
+                self.standard_dtcs
+                    .extend(records.into_iter().map(standard_snapshot));
+            }
             StepResult::StepError { kind, detail } => {
                 let module =
                     module_for_request(request, modules).unwrap_or_else(|| "broadcast".into());
@@ -408,11 +422,12 @@ impl DiagnosticResult {
     pub fn record_profile_dtcs(
         &mut self,
         profile_id: &str,
+        service_id: Option<u8>,
         dtcs: Vec<crate::profiles::DecodedDtc>,
     ) {
         self.profile_dtcs.extend(
             dtcs.into_iter()
-                .map(|dtc| profile_dtc_to_snapshot(profile_id, dtc)),
+                .map(|dtc| profile_dtc_to_snapshot(profile_id, service_id, dtc)),
         );
     }
 
@@ -426,23 +441,27 @@ impl DiagnosticResult {
             if !seen.insert(dtc.key.clone()) {
                 continue;
             }
-            let pids = spec
-                .and_then(|spec| spec.lookup_dtc(&dtc.key.code))
-                .and_then(|entry| entry.related_pids.as_deref())
-                .map(|related| {
-                    related
-                        .iter()
-                        .filter_map(|pid| u8::try_from(*pid).ok())
-                        .map(Pid)
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_else(|| DEFAULT_FREEZE_FRAME_PIDS.to_vec());
-            work.push(FreezeFrameWork {
-                dtc: dtc.key.clone(),
-                pids,
-            });
+            work.push(Self::frame_for(&dtc.key, spec));
         }
         work
+    }
+
+    pub(super) fn frame_for(key: &DiagnosticDtcKey, spec: Option<&VehicleSpec>) -> FreezeFrameWork {
+        let pids = spec
+            .and_then(|spec| spec.lookup_dtc(&key.code))
+            .and_then(|entry| entry.related_pids.as_deref())
+            .map(|related| {
+                related
+                    .iter()
+                    .filter_map(|pid| u8::try_from(*pid).ok())
+                    .map(Pid)
+                    .collect()
+            })
+            .unwrap_or_else(|| DEFAULT_FREEZE_FRAME_PIDS.to_vec());
+        FreezeFrameWork {
+            dtc: key.clone(),
+            pids,
+        }
     }
 
     pub fn record_freeze_frame_reading(
@@ -481,7 +500,7 @@ fn snapshot_error_from_step(result: StepResult) -> DiagnosticResultError {
             },
             detail,
         },
-        StepResult::Data(_) | StepResult::Faults(_) => {
+        StepResult::Data(_) | StepResult::Faults(..) => {
             unreachable!("freeze-frame error conversion requires step error")
         }
     }
@@ -522,7 +541,7 @@ pub async fn execute_freeze_frame_pid<A: Adapter>(
                 raw: Vec::new(),
                 error: Some(snapshot_error_from_step(as_step_error)),
             }),
-            StepResult::Data(_) | StepResult::Faults(_) => {
+            StepResult::Data(_) | StepResult::Faults(..) => {
                 unreachable!("error mapping cannot produce data")
             }
         },
@@ -534,7 +553,7 @@ pub async fn execute_freeze_frame_pid<A: Adapter>(
 /// no-data confirmation is prunable as Unsupported.
 pub fn capability_outcome(step: &StepResult, prior_no_data: bool) -> CapabilityOutcome {
     match step {
-        StepResult::Data(_) | StepResult::Faults(_) => CapabilityOutcome::Supported,
+        StepResult::Data(_) | StepResult::Faults(..) => CapabilityOutcome::Supported,
         StepResult::StepError {
             kind: StepErrorKind::NoData,
             ..
@@ -590,8 +609,11 @@ pub async fn execute_session_request<A: Adapter>(
                     detail: "DTC request denied outside Diagnostic mode".into(),
                 });
             }
-            return match session.read_standard_dtcs(request.service, target).await {
-                Ok(records) => Ok(StepResult::Faults(records)),
+            return match session.scan_standard_dtcs(request.service, target).await {
+                Ok(read) => Ok(StepResult::Faults(
+                    read.records,
+                    read.issue.map(|err| err.to_string()),
+                )),
                 Err(err) => map_obd2_result(Err(err)),
             };
         }
@@ -751,7 +773,7 @@ where
             });
         }
         match transport.request(*request).await {
-            Ok(StepResult::Data(_) | StepResult::Faults(_)) => completed += 1,
+            Ok(StepResult::Data(_) | StepResult::Faults(..)) => completed += 1,
             Ok(StepResult::StepError { .. }) => {
                 completed += 1;
                 step_errors += 1;

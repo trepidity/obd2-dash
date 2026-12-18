@@ -7,7 +7,8 @@ use tokio::sync::mpsc;
 
 use crate::ai::{AiConfig, AiInsights};
 use crate::domain::{
-    ConnectionState, DiagnosticScanEntry, DiscoveryState, DomainMessage, DomainState, O2Reading,
+    ConnectionState, DiagnosticScanEntry, DiagnosticScanResult, DiagnosticScanScope,
+    DiscoveryState, DomainMessage, DomainState, DtcService, O2Reading,
 };
 use crate::nhtsa::NhtsaVehicle;
 use crate::scanner::{DeviceKind, DiscoveredDevice, ScanEvent};
@@ -81,7 +82,8 @@ pub enum Message {
     PidUpdate(Pid, Reading),
     VoltageUpdate(f64),
     DtcUpdate(Vec<Dtc>),
-    DiagnosticScanUpdate(Vec<DiagnosticScanEntry>),
+    FaultIdentity(Option<String>),
+    DiagnosticScanUpdate(Vec<DiagnosticScanEntry>, Vec<Dtc>),
     ConnectionStatus(ConnectionState),
     DiscoveryUpdated(DiscoveryState),
     AdapterDetected(AdapterInfo),
@@ -134,10 +136,10 @@ pub enum Message {
     ProfileEvidence(Box<ProfileEvidenceRecord>),
     // Diagnostics commands
     DiagnosticReady(mpsc::UnboundedSender<DiagnosticCommand>),
-    ClearDtcsComplete,
+    ClearDtcsComplete(Option<ModuleId>),
     ClearDtcsError(String),
     FreezeFrameResult(crate::domain::FreezeFrameSnapshot),
-    FreezeFrameError(String),
+    FreezeFrameError(String, String),
     ActiveTestResult(GmActiveTestResult),
     // Raw protocol capture
     CaptureReady {
@@ -234,6 +236,8 @@ pub struct AppState {
     pub profile_state: Option<ProfileStateSnapshot>,
     // Clear DTC confirmation state
     pub clear_dtc_confirm: Option<ClearDtcConfirm>,
+    fault_vin: Option<String>,
+    faults: Vec<(DiagnosticScanScope, DtcService, Dtc)>,
 }
 
 impl AppState {
@@ -271,6 +275,8 @@ impl AppState {
             diagnostic_tx: None,
             profile_state: None,
             clear_dtc_confirm: None,
+            fault_vin: None,
+            faults: Vec::new(),
         }
     }
 
@@ -281,6 +287,60 @@ impl AppState {
         } else {
             false
         }
+    }
+
+    fn merge_fault_scan(&mut self, mut entries: Vec<DiagnosticScanEntry>, dtcs: Vec<Dtc>) {
+        let mut incoming = dtcs.into_iter();
+        for entry in &entries {
+            let count = match entry.result {
+                DiagnosticScanResult::Codes(n) | DiagnosticScanResult::Partial(n, _) => n,
+                _ => 0,
+            };
+            if matches!(
+                entry.result,
+                DiagnosticScanResult::Codes(_) | DiagnosticScanResult::Empty
+            ) {
+                self.faults.retain(|(scope, service, _)| {
+                    scope != &entry.scope || *service != entry.service
+                });
+            }
+            for dtc in incoming.by_ref().take(count) {
+                if let Some((_, _, old)) = self.faults.iter_mut().find(|(scope, service, old)| {
+                    scope == &entry.scope
+                        && *service == entry.service
+                        && old.code == dtc.code
+                        && old.status == dtc.status
+                }) {
+                    *old = dtc;
+                } else {
+                    self.faults.push((entry.scope.clone(), entry.service, dtc));
+                }
+            }
+        }
+        // Retained results from a module no longer discovered are unverified.
+        for (scope, service, _) in &self.faults {
+            if let Some(entry) = entries
+                .iter_mut()
+                .find(|e| e.scope == *scope && e.service == *service)
+            {
+                if matches!(entry.result, DiagnosticScanResult::Unsupported(_)) {
+                    entry.result = DiagnosticScanResult::Error(
+                        "Vehicle rejected a previously supported fault request".into(),
+                    );
+                }
+            } else {
+                entries.push(DiagnosticScanEntry {
+                    scope: scope.clone(),
+                    service: *service,
+                    result: DiagnosticScanResult::NoData,
+                });
+            }
+        }
+        let mut visible = self.faults.iter().map(|(_, _, dtc)| dtc.clone()).collect();
+        obd2_core::session::diagnostics::dedup_dtcs(&mut visible);
+        self.domain
+            .update(DomainMessage::DiagnosticScanUpdate(entries));
+        self.domain.update(DomainMessage::DtcUpdate(visible));
     }
 
     pub fn update(&mut self, msg: Message) {
@@ -294,11 +354,38 @@ impl AppState {
             Message::DtcUpdate(dtcs) => {
                 self.domain.update(DomainMessage::DtcUpdate(dtcs));
             }
-            Message::DiagnosticScanUpdate(entries) => {
-                self.domain
-                    .update(DomainMessage::DiagnosticScanUpdate(entries));
+            Message::FaultIdentity(vin) => {
+                if vin.is_none() || self.fault_vin != vin {
+                    self.faults.clear();
+                    self.domain.stored_dtcs.clear();
+                    self.domain.diagnostic_scan.clear();
+                    self.domain.diagnostic_scan_updated = None;
+                }
+                self.fault_vin = vin;
             }
+            Message::DiagnosticScanUpdate(entries, dtcs) => self.merge_fault_scan(entries, dtcs),
             Message::ConnectionStatus(state) => {
+                if self.domain.freeze_frame_pending
+                    && matches!(
+                        state,
+                        ConnectionState::Disconnected
+                            | ConnectionState::Connecting
+                            | ConnectionState::Error(_)
+                    )
+                {
+                    if let Some(popup) = &mut self.popup {
+                        if popup
+                            .body
+                            .last()
+                            .is_some_and(|line| line == crate::tui::panel::FRAME_LOADING)
+                        {
+                            popup.body.pop();
+                            popup.body.push(
+                                "Adapter disconnected during the freeze-frame request.".into(),
+                            );
+                        }
+                    }
+                }
                 self.domain.update(DomainMessage::ConnectionStatus(state));
             }
             Message::DiscoveryUpdated(discovery) => {
@@ -422,10 +509,20 @@ impl AppState {
             Message::DiagnosticReady(tx) => {
                 self.diagnostic_tx = Some(tx);
             }
-            Message::ClearDtcsComplete => {
-                self.domain.stored_dtcs.clear();
+            Message::ClearDtcsComplete(target) => {
+                // Acknowledgement does not verify the post-clear fault list.
+                let keep = |dtc: &Dtc| {
+                    dtc.status == obd2_core::protocol::dtc::DtcStatus::Permanent
+                        || target
+                            .as_ref()
+                            .is_some_and(|module| dtc.source_module.as_ref() != Some(&module.0))
+                };
+                self.faults.retain(|(_, _, dtc)| keep(dtc));
+                self.domain.stored_dtcs.retain(keep);
+                self.domain.diagnostic_scan.clear();
+                self.domain.diagnostic_scan_updated = None;
                 self.clear_dtc_confirm = None;
-                tracing::info!("DTCs cleared successfully");
+                tracing::info!("Vehicle acknowledged clear request. Awaiting the next fault scan.");
             }
             Message::ClearDtcsError(e) => {
                 self.domain.last_error = Some(format!("Clear DTCs failed: {}", e));
@@ -433,11 +530,32 @@ impl AppState {
                 tracing::warn!("Clear DTCs failed: {}", e);
             }
             Message::FreezeFrameResult(snapshot) => {
-                self.domain.freeze_frame_pending = false;
-                self.domain.freeze_frame_data = Some(snapshot);
+                if let Some(popup) = self
+                    .popup
+                    .as_mut()
+                    .filter(|p| p.title == snapshot.dtc_code && self.domain.freeze_frame_pending)
+                {
+                    popup.body.pop();
+                    popup.body.push("Freeze-frame readings".into());
+                    for (pid, value, unit) in &snapshot.readings {
+                        popup
+                            .body
+                            .push(format!("  {}: {:.1} {}", pid.name(), value, unit));
+                    }
+                    self.domain.freeze_frame_pending = false;
+                    self.domain.freeze_frame_data = Some(snapshot);
+                }
             }
-            Message::FreezeFrameError(e) => {
-                self.domain.freeze_frame_pending = false;
+            Message::FreezeFrameError(code, e) => {
+                if let Some(popup) = self
+                    .popup
+                    .as_mut()
+                    .filter(|p| p.title == code && self.domain.freeze_frame_pending)
+                {
+                    popup.body.pop();
+                    popup.body.push(e.clone());
+                    self.domain.freeze_frame_pending = false;
+                }
                 tracing::debug!("Freeze-frame: {}", e);
             }
             Message::ActiveTestResult(result) => {

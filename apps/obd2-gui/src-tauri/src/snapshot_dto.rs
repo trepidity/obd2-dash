@@ -32,8 +32,18 @@ pub struct DtcSnapshot {
     pub code: String,
     pub module: String,
     pub status: String,
+    pub lifecycle: FaultLifecycle,
+    pub status_flags: Vec<String>,
     pub description: Option<String>,
     pub notes: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum FaultLifecycle {
+    Stored,
+    Pending,
+    Permanent,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -444,9 +454,10 @@ fn capability_state_dto(snapshot: &RunnerSnapshot) -> CapabilityStateDto {
 }
 
 fn dtc_snapshot(dtc: &DiagnosticDtc) -> DtcSnapshot {
+    use obd2_dash::mode_runner::snapshot::DiagnosticDtcStatus;
     let origin = match &dtc.origin {
         DiagnosticDtcOrigin::Standard => "standard",
-        DiagnosticDtcOrigin::Profile { profile_id } => profile_id.as_str(),
+        DiagnosticDtcOrigin::Profile { profile_id, .. } => profile_id.as_str(),
     };
     DtcSnapshot {
         code: dtc.key.code.clone(),
@@ -455,6 +466,12 @@ fn dtc_snapshot(dtc: &DiagnosticDtc) -> DtcSnapshot {
             .module
             .clone()
             .unwrap_or_else(|| "broadcast".to_string()),
+        lifecycle: match dtc.key.status {
+            DiagnosticDtcStatus::Stored => FaultLifecycle::Stored,
+            DiagnosticDtcStatus::Pending => FaultLifecycle::Pending,
+            DiagnosticDtcStatus::Permanent => FaultLifecycle::Permanent,
+        },
+        status_flags: dtc.status_flags.clone(),
         status: format!("{:?} ({origin})", dtc.key.status).to_lowercase(),
         description: dtc.description.clone(),
         notes: dtc.notes.clone(),

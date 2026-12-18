@@ -167,11 +167,12 @@ fn make_widget_block(kind: WidgetKind, focused: bool, state: &AppState) -> Block
                 None => Color::DarkGray,
             },
             WidgetKind::DiagnosticScanPanel
-                if state
-                    .domain
-                    .diagnostic_scan
-                    .iter()
-                    .any(|entry| matches!(entry.result, DiagnosticScanResult::Error(_))) =>
+                if state.domain.diagnostic_scan.iter().any(|entry| {
+                    matches!(
+                        entry.result,
+                        DiagnosticScanResult::Error(_) | DiagnosticScanResult::Partial(..)
+                    )
+                }) =>
             {
                 Color::Red
             }
@@ -1255,6 +1256,7 @@ fn diagnostic_scan_scope_label(scope: &DiagnosticScanScope) -> String {
 fn diagnostic_scan_result_label(result: &DiagnosticScanResult) -> String {
     match result {
         DiagnosticScanResult::Codes(count) => format!("{count} dtc"),
+        DiagnosticScanResult::Partial(count, _) => format!("{count} partial"),
         DiagnosticScanResult::Empty => "empty".to_string(),
         DiagnosticScanResult::NoData => "no data".to_string(),
         DiagnosticScanResult::Unsupported(_) => "unsup".to_string(),
@@ -1264,7 +1266,7 @@ fn diagnostic_scan_result_label(result: &DiagnosticScanResult) -> String {
 
 fn diagnostic_scan_result_color(result: &DiagnosticScanResult) -> Color {
     match result {
-        DiagnosticScanResult::Codes(_) => Color::Red,
+        DiagnosticScanResult::Codes(_) | DiagnosticScanResult::Partial(..) => Color::Red,
         DiagnosticScanResult::Empty => Color::Green,
         DiagnosticScanResult::NoData => Color::DarkGray,
         DiagnosticScanResult::Unsupported(_) => Color::Yellow,

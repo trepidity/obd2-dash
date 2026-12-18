@@ -175,6 +175,7 @@ pub async fn prepare_session<A: Adapter>(
 
     let generation = next_generation();
     let identity = acquire_identity(session, EXTRA_VIN_READS).await;
+    let _ = tx.send(Message::FaultIdentity(identity.vin.clone()));
     if let Some(vin) = identity.vin.as_ref() {
         let _ = tx.send(Message::VinDetected(vin.clone()));
     }
@@ -522,6 +523,7 @@ async fn poll_dtcs<A: Adapter>(
     gm_backoff: &mut GmClass2Backoff,
 ) {
     let mut scan = scan_standard_dtcs(session).await;
+    let profile_start = scan.dtcs.len();
     append_profile_dtcs(
         session,
         &mut scan,
@@ -532,15 +534,12 @@ async fn poll_dtcs<A: Adapter>(
         gm_backoff,
     )
     .await;
-    enrich_dtcs(session, &mut scan.dtcs);
-    obd2_core::session::diagnostics::dedup_dtcs(&mut scan.dtcs);
-    apply_profile_dtc_notes(&mut scan.dtcs, &scan.profile_notes);
-
-    // Keep the last known faults when no valid replacement was received.
-    if !scan.dtcs.is_empty() || crate::domain::dtc_scan_complete(&scan.entries) {
-        let _ = tx.send(Message::DtcUpdate(scan.dtcs));
-    }
-    let _ = tx.send(Message::DiagnosticScanUpdate(scan.entries));
+    let profile = &mut scan.dtcs[profile_start..];
+    enrich_dtcs(session, profile);
+    apply_profile_dtc_notes(profile, &scan.profile_notes);
+    // Preserve request order and counts until the UI has replaced only
+    // the service/target pairs that the vehicle actually answered.
+    let _ = tx.send(Message::DiagnosticScanUpdate(scan.entries, scan.dtcs));
 }
 
 struct DtcScan {
@@ -848,14 +847,16 @@ async fn append_dtc_probe<A: Adapter>(
     target: Target,
 ) {
     let result = match session
-        .read_standard_dtcs(service.service_id(), target)
+        .scan_standard_dtcs(service.service_id(), target)
         .await
     {
-        Ok(records) => {
-            let count = records.len();
+        Ok(read) => {
+            let count = read.records.len();
             scan.dtcs
-                .extend(records.into_iter().map(|record| record.dtc));
-            if count == 0 {
+                .extend(read.records.into_iter().map(|record| record.dtc));
+            if let Some(issue) = read.issue {
+                DiagnosticScanResult::Partial(count, issue.to_string())
+            } else if count == 0 {
                 DiagnosticScanResult::Empty
             } else {
                 DiagnosticScanResult::Codes(count)
@@ -980,16 +981,16 @@ async fn handle_diagnostic_command<A: Adapter>(
     match cmd {
         DiagnosticCommand::ClearAll => match session.clear_dtcs().await {
             Ok(()) => {
-                let _ = tx.send(Message::ClearDtcsComplete);
+                let _ = tx.send(Message::ClearDtcsComplete(None));
             }
             Err(e) => {
                 let _ = tx.send(Message::ClearDtcsError(e.to_string()));
             }
         },
         DiagnosticCommand::ClearOnModule(module_id) => {
-            match session.clear_dtcs_on_module(module_id).await {
+            match session.clear_dtcs_on_module(module_id.clone()).await {
                 Ok(()) => {
-                    let _ = tx.send(Message::ClearDtcsComplete);
+                    let _ = tx.send(Message::ClearDtcsComplete(Some(module_id)));
                 }
                 Err(e) => {
                     let _ = tx.send(Message::ClearDtcsError(e.to_string()));
@@ -1009,7 +1010,7 @@ async fn handle_diagnostic_command<A: Adapter>(
                 )),
             };
             if let Some(message) = issue {
-                let _ = tx.send(Message::FreezeFrameError(message));
+                let _ = tx.send(Message::FreezeFrameError(dtc_code, message));
                 return;
             }
             let mut readings = Vec::new();
@@ -1028,7 +1029,8 @@ async fn handle_diagnostic_command<A: Adapter>(
                 }));
             } else {
                 let _ = tx.send(Message::FreezeFrameError(
-                    "No freeze-frame data available".into(),
+                    dtc_code,
+                    "The vehicle returned no usable readings for frame 0.".into(),
                 ));
             }
         }

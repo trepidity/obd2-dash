@@ -24,7 +24,10 @@ pub enum DiagnosticDtcStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiagnosticDtcOrigin {
     Standard,
-    Profile { profile_id: String },
+    Profile {
+        profile_id: String,
+        service_id: Option<u8>,
+    },
 }
 
 /// Decoded DTC data retained from an operator-initiated diagnostic pass.

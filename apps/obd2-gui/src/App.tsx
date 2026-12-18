@@ -241,6 +241,8 @@ function initialSnapshot(): DiagnosticSnapshot {
     speed_mph: 0,
     alerts: ["Opening live serial session"],
     dtcs: [],
+    dtc_scan_complete: false,
+    dtc_scan_issue: null,
     modules: [],
   };
 }
@@ -1650,15 +1652,17 @@ function AlertsPanel({ alerts }: { alerts: string[] }) {
 }
 
 function DtcPanel({ dtcs, scanned, issue }: { dtcs: DtcSnapshot[]; scanned: boolean; issue?: string | null }) {
-  const pendingCount = dtcs.filter((dtc) => dtc.status.includes("pending")).length;
-  const currentCount = dtcs.filter((dtc) => dtc.status.includes("current")).length;
-  const storedCount = Math.max(0, dtcs.length - pendingCount);
+  const counts = { stored: 0, pending: 0, permanent: 0, current: 0 };
+  for (const dtc of dtcs) {
+    counts[dtc.lifecycle]++;
+    if (dtc.status_flags.includes("current")) counts.current++;
+  }
 
   return (
     <Panel title="DTCs" icon={<FileText size={14} />}>
       {issue && (
         <div role="status" className="mb-3 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-3 text-sm text-amber-100">
-          Incomplete DTC scan. {issue} Run diagnostics again to refresh the results.
+          Incomplete DTC scan. {issue} {dtcs.length > 0 && "Some codes may be from an earlier scan."} Run diagnostics again to refresh the results.
         </div>
       )}
       {!scanned && !issue && (
@@ -1689,10 +1693,11 @@ function DtcPanel({ dtcs, scanned, issue }: { dtcs: DtcSnapshot[]; scanned: bool
           ))}
         </div>
       )}
-      {scanned && <div className="mt-3 grid grid-cols-1 gap-2 text-xs text-zinc-400 sm:grid-cols-3">
-        <div className="rounded-md border border-zinc-800 px-3 py-2">Stored {storedCount}</div>
-        <div className="rounded-md border border-zinc-800 px-3 py-2">Pending {pendingCount}</div>
-        <div className="rounded-md border border-zinc-800 px-3 py-2">Current {currentCount}</div>
+      {scanned && !issue && <div className="mt-3 grid grid-cols-2 gap-2 text-xs text-zinc-400">
+        <div className="rounded-md border border-zinc-800 px-3 py-2">Stored {counts.stored}</div>
+        <div className="rounded-md border border-zinc-800 px-3 py-2">Pending {counts.pending}</div>
+        <div className="rounded-md border border-zinc-800 px-3 py-2">Permanent {counts.permanent}</div>
+        <div className="rounded-md border border-zinc-800 px-3 py-2">Current {counts.current}</div>
       </div>}
     </Panel>
   );
