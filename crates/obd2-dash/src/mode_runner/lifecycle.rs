@@ -438,7 +438,14 @@ where
             &self.manual_profile_confirmation,
         ) {
             (Some(_), _, _) => (observed_identity, Some(VinSource::Observed)),
-            (None, Some(identity), _) => (identity, Some(VinSource::Observed)),
+            (None, Some(identity), _) => {
+                // A rescan observed this VIN on the previous connection. The
+                // replacement Session needs its own profile and routing state.
+                if let Some(vin) = &identity.vin {
+                    new_session.session.install_vehicle_identity(vin.clone())?;
+                }
+                (identity, Some(VinSource::Observed))
+            }
             (None, None, Some(confirmation)) => (
                 IdentityOutcome {
                     vin: Some(confirmation.vin.clone()),
@@ -1225,7 +1232,7 @@ where
             let outcome = if initial == CapabilityOutcome::Unverified {
                 match self.read_pid_probe(pid).await {
                     Ok(value) => {
-                        self.record_standard_signal(pid, &descriptor.key.request_id, value);
+                        self.record_standard_signal(pid, &descriptor.key.request_id, value, true);
                         CapabilityOutcome::Supported
                     }
                     Err(super::verifier::ProbeError::UnsupportedPid)
@@ -1237,6 +1244,9 @@ where
             } else {
                 initial
             };
+            if outcome != CapabilityOutcome::Supported {
+                self.invalidate_vehicle_alert(pid);
+            }
             staged.insert(descriptor.key, outcome);
             self.snapshot.mode = ModeState::Discovering {
                 origin: super::snapshot::DiscoveryOrigin::Rescan,
@@ -1440,7 +1450,7 @@ where
             let pid = parse_standard_pid(&key.request_id)?;
             match self.read_pid_probe(pid).await {
                 Ok(value) => {
-                    self.record_standard_signal(pid, &key.request_id, value);
+                    self.record_standard_signal(pid, &key.request_id, value, false);
                     self.snapshot.sample_at = Some(Instant::now());
                     self.publish();
                     did_work = true;
@@ -1454,6 +1464,7 @@ where
                     // (retaining the last published value) and let the
                     // verifier reclassify it with backoff; the telemetry
                     // failure itself does not consume a verifier attempt.
+                    self.invalidate_vehicle_alert(pid);
                     self.capabilities
                         .insert(key.clone(), CapabilityOutcome::Unverified);
                     if !self.verifier.contains(&key) {
@@ -1491,7 +1502,7 @@ where
             if let Ok(value) = result {
                 // §9.1 step 5: a successful verification publishes its value
                 // immediately rather than waiting for the next telemetry pass.
-                self.record_standard_signal(pid, &key.request_id, value);
+                self.record_standard_signal(pid, &key.request_id, value, true);
             }
             if let Some(persistence) = self.persistence.as_mut() {
                 persistence.observe(
@@ -1551,11 +1562,19 @@ where
             .map_err(|error| anyhow!("PID {:02X} failed: {error:?}", pid.0))
     }
 
-    fn record_standard_signal(&mut self, pid: Pid, key: &str, value: f64) {
-        if self.snapshot.signals.get(key) == Some(&value) {
+    fn invalidate_vehicle_alert(&mut self, pid: Pid) {
+        if self.snapshot.vehicle_alerts.contains_key(&pid.0) {
+            std::sync::Arc::make_mut(&mut self.snapshot.vehicle_alerts).remove(&pid.0);
+        }
+    }
+
+    fn record_standard_signal(&mut self, pid: Pid, key: &str, value: f64, reverified: bool) {
+        if self.snapshot.signals.get(key) != Some(&value) {
+            std::sync::Arc::make_mut(&mut self.snapshot.signals).insert(key.to_owned(), value);
+        } else if !reverified {
             return;
         }
-        std::sync::Arc::make_mut(&mut self.snapshot.signals).insert(key.to_owned(), value);
+        // Reverification can restore a demoted PID at the same numeric value.
         if self.snapshot.vehicle_name.is_some() {
             let alert = self
                 .session
@@ -1564,8 +1583,8 @@ where
             if let Some(alert) = alert {
                 std::sync::Arc::make_mut(&mut self.snapshot.vehicle_alerts)
                     .insert(pid.0, alert.message);
-            } else if self.snapshot.vehicle_alerts.contains_key(&pid.0) {
-                std::sync::Arc::make_mut(&mut self.snapshot.vehicle_alerts).remove(&pid.0);
+            } else {
+                self.invalidate_vehicle_alert(pid);
             }
         }
     }

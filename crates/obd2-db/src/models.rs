@@ -243,6 +243,16 @@ pub struct ResolvedThreshold {
 impl ResolvedThreshold {
     /// Check a value against this threshold and return an alert if violated.
     pub fn check(&self, value: f64, pid_name: &str) -> Option<Alert> {
+        self.check_limits(value, pid_name, false)
+    }
+
+    /// Use the same inclusive upper limits as the core vehicle spec while
+    /// keeping the existing low limits and the caller's resolved overrides.
+    pub fn check_inclusive_high(&self, value: f64, pid_name: &str) -> Option<Alert> {
+        self.check_limits(value, pid_name, true)
+    }
+
+    fn check_limits(&self, value: f64, pid_name: &str, inclusive_high: bool) -> Option<Alert> {
         // Critical checks first
         if let Some(lc) = self.low_critical {
             if value < lc {
@@ -257,7 +267,7 @@ impl ResolvedThreshold {
             }
         }
         if let Some(hc) = self.high_critical {
-            if value > hc {
+            if value > hc || (inclusive_high && value == hc) {
                 return Some(Alert {
                     pid_code: self.pid_code,
                     pid_name: pid_name.to_string(),
@@ -282,7 +292,7 @@ impl ResolvedThreshold {
             }
         }
         if let Some(hw) = self.high_warning {
-            if value > hw {
+            if value > hw || (inclusive_high && value == hw) {
                 return Some(Alert {
                     pid_code: self.pid_code,
                     pid_name: pid_name.to_string(),

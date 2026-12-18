@@ -1047,7 +1047,29 @@ fn handle_vin_detected(
 
     // 1. Try exact VIN match
     match database.get_vehicle(vin) {
-        Ok(Some(info)) => {
+        Ok(Some(mut info)) => {
+            // Earlier versions copied every field of the manual demo car to
+            // other matching VINs. These rows carry no provenance. Correct
+            // their presentation only, leaving the stored row and overrides intact.
+            if let Some(core) = matched.as_deref() {
+                if info.year == core.year
+                    && info.make == core.make
+                    && info.engine_family_code == core.engine_family_code
+                    && info.model.as_deref() == Some("Cooper S")
+                    && info.trim.as_deref() == Some("S")
+                {
+                    if info.transmission_type.as_deref() == Some("Manual")
+                        && info.drive_type == core.drive_type
+                        && info.fuel_type.as_deref() == Some("Gasoline")
+                        && info.displacement_l == core.displacement_l
+                        && info.cylinders == core.cylinders
+                    {
+                        info.transmission_type = None;
+                    }
+                    info.model.clone_from(&core.model);
+                    info.trim = None;
+                }
+            }
             tracing::info!("Exact VIN match: {}", info.display_name());
             apply_vehicle_info(state, info, database);
             return;

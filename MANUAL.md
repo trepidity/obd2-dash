@@ -643,7 +643,7 @@ For example, the RPM thresholds differ by engine:
 | Engine | Warning | Critical |
 |--------|---------|----------|
 | Default | 5500 | 6500 |
-| W11B16 (Mini) | 6000 | 6800 |
+| W11B16 (MINI R53) | 6200 | 6800 |
 | LLY (Duramax) | 2800 | 3200 |
 
 ### Default Thresholds

@@ -567,7 +567,18 @@ impl DomainState {
 
         // Check against threshold if we have one
         if let Some(threshold) = self.thresholds_cache.get(&code) {
-            if let Some(alert) = threshold.check(value, pid.name()) {
+            let use_core_limits = matches!(pid, Pid::ENGINE_RPM | Pid::COOLANT_TEMP)
+                && self
+                    .vehicle_info
+                    .as_ref()
+                    .and_then(|v| v.engine_family_code.as_deref())
+                    == Some("W11B16");
+            let alert = if use_core_limits {
+                threshold.check_inclusive_high(value, pid.name())
+            } else {
+                threshold.check(value, pid.name())
+            };
+            if let Some(alert) = alert {
                 let msg = format!("{}", alert);
                 if previous_alert.as_deref() != Some(msg.as_str()) {
                     match alert.level {
