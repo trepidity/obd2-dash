@@ -2,7 +2,7 @@
 id: DASH-EFF-001
 type: effort
 domain: diagnostics
-status: building
+status: closing
 owner: Jared
 base: e2fee1c2cafe333ae85f1eaf6446fffe15e3f355
 review: yes
@@ -18,7 +18,7 @@ Jared, 2026-12-17: "It seems that decoding should happen in core" followed by "G
 1. Both dashboard paths use the same interpretation and distinguish failures per DASH-REQ-001.
 
 ## Members
-- DASH-PLAN-001 — Core decoding and dashboard integration — open
+- DASH-PLAN-001 — Core decoding and dashboard integration — coded (ba4fae6)
 
 ## Closure
 None.
