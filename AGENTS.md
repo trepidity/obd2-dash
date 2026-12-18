@@ -80,7 +80,7 @@ cargo clippy
 
 ## Verification
 
-Mode: not declared — open question for Jared. Keep the commands above and exercise the real consumer. Do not add tests without direction.
+Mode: hybrid. Source: Jared, 2026-12-17. Existing suites plus mock and hardware UAT. Keep the commands above and exercise the real consumer. Do not add tests without direction.
 
 ## Documents
 
