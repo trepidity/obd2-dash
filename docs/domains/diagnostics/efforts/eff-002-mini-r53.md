@@ -2,7 +2,7 @@
 id: DASH-EFF-002
 type: effort
 domain: diagnostics
-status: closing
+status: closed
 owner: Jared
 base: cec08eb1336473b3234b82354b7145c5402fb7d8
 review: yes
@@ -25,4 +25,5 @@ The 2006 MINI Cooper S R53 is recognized offline in core and the dashboard.
 - Local evidence: docs/evidence/mini-review.md (untracked)
 - Remediation: obd2-dash 3ea0522 addressed legacy cache display, recovered VINs, stale alerts, exact limits and the manual in one round.
 - Local evidence: docs/evidence/mini-live.md (untracked). The 2026-12-18 hardware follow-up postdates the original review.
-- Remaining findings: No open findings from the review. Engine-running behavior, native GUI recovery and owner acceptance remain pending. The core revision 843c8eb must be published before a fresh remote dashboard build.
+- Remaining findings: No open findings from the review. The R53 held its connection through engine start and idle. The native GUI connected after a quiet interval on warm restart.
+- Closed: accepted by Jared, 2026-12-18: "ship"

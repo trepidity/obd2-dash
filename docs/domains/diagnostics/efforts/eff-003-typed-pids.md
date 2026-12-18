@@ -2,7 +2,7 @@
 id: DASH-EFF-003
 type: effort
 domain: diagnostics
-status: closing
+status: closed
 owner: Jared
 base: 02417eb733e2a20d0388ec31d40aa8091df1d9ba
 review: yes
@@ -23,4 +23,5 @@ The live GUI recognizes typed Mode 01 readings and preserves their meaning acros
 - Review: gpt-6.3-astra, 2026-12-18. Ready with fixes.
 - Local evidence: docs/evidence/typed-pids.md (untracked)
 - Remediation: dash 152fbaf retained cached readings with per-PID status, delayed retries and checked for cancellation at the rescan commit boundary.
-- Remaining findings: None open. Owner acceptance is pending. The native GUI needed a quiet interval on warm restart. Transient sensor failure and cancellation precisely during the final request were not forced on the car.
+- Remaining findings: None open. The native GUI needed a quiet interval on warm restart. Transient sensor failure and cancellation precisely during the final request were not forced on the car.
+- Closed: accepted by Jared, 2026-12-18: "ship"

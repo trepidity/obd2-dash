@@ -32,5 +32,5 @@ None yet.
 | ID | Title | Status | Summary |
 | --- | --- | --- | --- |
 | [DASH-EFF-001](efforts/eff-001-decoding.md) | Shared vehicle decoding | closing | Deliver shared decoding across both repositories. |
-| [DASH-EFF-002](efforts/eff-002-mini-r53.md) | 2006 MINI Cooper S R53 support | closing | Recognize the R53 in core and dash. |
-| [DASH-EFF-003](efforts/eff-003-typed-pids.md) | Typed standard PID support | closing | Verify and display the seven R53 parameters. |
+| [DASH-EFF-002](efforts/eff-002-mini-r53.md) | 2006 MINI Cooper S R53 support | closed | Recognize the R53 in core and dash. |
+| [DASH-EFF-003](efforts/eff-003-typed-pids.md) | Typed standard PID support | closed | Verify and display the seven R53 parameters. |
