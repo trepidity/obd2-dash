@@ -351,7 +351,7 @@ Every message that flows through the app is captured:
 - **Battery voltage**: Captured every poll cycle
 - **Diagnostic trouble codes**: Captured every ~2.5 seconds (10 poll cycles)
 - **Enhanced PIDs**: Manufacturer-specific readings captured every ~1.25 seconds (5 poll cycles)
-- **O2 monitoring**: O2 sensor test results captured every ~5 seconds (20 poll cycles)
+- **O2 monitoring** runs every 20 poll cycles except on the identified 2006 MINI Cooper S (R53). The R53 live dashboard uses the ECU's advertised PIDs and keeps readiness and fault checks active. The GUI diagnostic scan can still request Mode 05 on eligible vehicles.
 
 Recording works identically for both real and mock connections.
 

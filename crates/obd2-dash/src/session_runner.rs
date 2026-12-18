@@ -62,6 +62,7 @@ pub struct SessionRunnerConfig {
 pub struct PreparedSession {
     poll_ms: u64,
     poll_config: PollConfig,
+    periodic_o2: bool,
     enhanced_targets: Vec<EnhancedPollTarget>,
     gm_class2_backoff: GmClass2Backoff,
     last_connection: Option<ConnectionState>,
@@ -176,13 +177,16 @@ pub async fn prepare_session<A: Adapter>(
     let generation = next_generation();
     let identity = acquire_identity(session, EXTRA_VIN_READS).await;
     let _ = tx.send(Message::FaultIdentity(identity.vin.clone()));
+    let mut is_r53 = false;
     if let Some(vin) = identity.vin.as_ref() {
         // A VIN pattern copied from the demo vehicle would also copy its
         // transmission. The matched R53 spec only identifies the powertrain.
         let matched = session.vehicle().and_then(|vehicle| {
             let spec = vehicle.spec.as_ref()?;
             let engine = &spec.identity.engine;
-            if engine.code != "W11B16" {
+            if engine.code != "W11B16"
+                || !spec.identity.models.iter().any(|m| m == "Cooper S (R53)")
+            {
                 return None;
             }
             let year = vehicle.decoded_vin.as_ref()?.year?;
@@ -206,6 +210,7 @@ pub async fn prepare_session<A: Adapter>(
                 cylinders: Some(i32::from(engine.cylinders)),
             }))
         });
+        is_r53 = matched.is_some();
         let _ = tx.send(Message::VinDetected(vin.clone(), matched));
     }
     emit_session_state(session, tx, &mut last_connection);
@@ -217,10 +222,17 @@ pub async fn prepare_session<A: Adapter>(
     publish_enhanced_targets(&enhanced_targets, tx);
 
     let pids_to_poll = match session.supported_pids().await {
+        // The R53 bitmap agrees with live responses. The generic fallback
+        // for incomplete bitmaps adds six NO DATA requests every cycle here.
+        Ok(supported) if is_r53 && !supported.is_empty() => {
+            let mut pids = config.standard_pids;
+            pids.retain(|pid| supported.contains(pid));
+            pids
+        }
         Ok(supported) if !supported.is_empty() => {
             planned_standard_pids(&config.standard_pids, Some(&supported), &profile_state)
         }
-        Ok(_) | Err(_) => config.standard_pids.clone(),
+        Ok(_) | Err(_) => config.standard_pids,
     };
 
     let poll_config = PollConfig::new(pids_to_poll)
@@ -230,6 +242,9 @@ pub async fn prepare_session<A: Adapter>(
     Ok(PreparedSession {
         poll_ms: config.poll_ms,
         poll_config,
+        // All 72 Mode 05 requests returned NO DATA on this ECU. Leave
+        // the full sweep to explicit diagnostics so live data keeps flowing.
+        periodic_o2: !is_r53,
         enhanced_targets,
         gm_class2_backoff: GmClass2Backoff::default(),
         last_connection,
@@ -332,7 +347,9 @@ pub async fn run_prepared_session<A: Adapter>(
         }
 
         if cycle.is_multiple_of(20) {
-            poll_o2_monitoring(session, tx).await;
+            if prepared.periodic_o2 {
+                poll_o2_monitoring(session, tx).await;
+            }
             poll_readiness(session, tx).await;
             emit_session_state(session, tx, &mut prepared.last_connection);
             let discovery_changed = emit_discovery(session, tx, &mut prepared.last_discovery);
