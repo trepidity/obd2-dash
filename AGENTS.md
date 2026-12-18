@@ -1,9 +1,9 @@
 # AGENTS.md — obd2-dash
 
 **Stack profile:** SP-SYS (systems Rust + TUI; optional GUI app under `apps/`)  
-**Program rules (workspace root, sibling of this repo):**  
-`../HAULLOGIC-CODING-STANDARDS-AND-AGENT-SOP.md`  
-`../HAULLOGIC-MASTER-DESIGN-MATRIX.md`
+- owner: Jared
+- release_scope: [unresolved]
+- Legacy, governing until migrated: Follow both workspace program documents listed in docs/README.md.
 
 This repository is not a web app. It is a real-time OBD-II diagnostics TUI (and related tools): serial/BLE hardware, recording/replay, profiles, and deep OEM probe R&D.
 
@@ -77,3 +77,15 @@ cargo clippy
 - Do not recommend large frameworks without concrete payoff  
 - Prefer stdlib and existing crate patterns before new dependencies  
 - Optimization claims: measured, likely, or speculative — say which  
+
+## Verification
+
+Mode: not declared — open question for Jared. Keep the commands above and exercise the real consumer. Do not add tests without direction.
+
+## Documents
+
+- Map: `docs/README.md`. Read the program rules in the Legacy row.
+- Records: `docs/domains/<domain>/`, indexed by each domain's `README.md`.
+- Designs: `docs/designs/`. Guides: `docs/guides/`. History: `docs/history/`.
+- Evidence: `docs/evidence/`, untracked.
+- Structure check: `superpowers-core:project-records` `scripts/check-records`.

@@ -43,3 +43,6 @@ crates/obd2-dash/tests/corpus/.staging/
 
 # macOS
 .DS_Store
+
+# Local verification evidence
+docs/evidence/
