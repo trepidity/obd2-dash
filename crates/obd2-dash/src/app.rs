@@ -91,7 +91,7 @@ pub enum Message {
     ProfileStateUpdate(ProfileStateSnapshot),
     IdentityConfidenceWarning(String),
     // UI-only
-    VinDetected(String),
+    VinDetected(String, Option<Box<obd2_db::models::VehicleInfo>>),
     DeviceFound(DiscoveredDevice),
     ScanComplete,
     StartConnect(DeviceKind),
@@ -426,7 +426,7 @@ impl AppState {
                 self.pending_connect = Some(kind);
                 self.scan_mode = ScanMode::Idle;
             }
-            Message::VinDetected(_) => {
+            Message::VinDetected(..) => {
                 // Handled in main loop
             }
             Message::NhtsaResult(_, _) => {

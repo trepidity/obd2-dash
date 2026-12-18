@@ -80,7 +80,7 @@ struct Cli {
     #[arg(long)]
     mock: bool,
 
-    /// Mock vehicle profile: mini, chevy, honda, or generic (default)
+    /// Mock vehicle profile: mini (alias r53), chevy, honda, or generic (default)
     #[arg(long, default_value = "generic")]
     mock_vehicle: String,
 
@@ -194,7 +194,11 @@ async fn main() -> Result<()> {
     let mock_vehicle_vin = mock_vin(&cli.mock_vehicle);
 
     // Look up vehicle info if using a known profile
-    let vehicle_info = database.get_vehicle(mock_vehicle_vin)?;
+    let vehicle_info = if cli.mock {
+        database.get_vehicle(mock_vehicle_vin)?
+    } else {
+        None
+    };
     let engine_family_code = vehicle_info
         .as_ref()
         .and_then(|v| v.engine_family_code.clone());
@@ -680,8 +684,8 @@ async fn run_tui(
             }
             msg = obd_rx.recv(), if !state.domain.recording.is_replaying() => {
                 match msg {
-                    Some(Message::VinDetected(vin)) => {
-                        handle_vin_detected(&mut state, &vin, &database, &obd_tx);
+                    Some(Message::VinDetected(vin, matched)) => {
+                        handle_vin_detected(&mut state, &vin, matched, &database, &obd_tx);
                     }
                     Some(Message::NhtsaResult(vin, nhtsa)) => {
                         handle_nhtsa_result(&mut state, &vin, nhtsa, &database);
@@ -925,8 +929,8 @@ async fn run_headless(
                         println!("Raw capture saved: {}", path.display());
                         state.update(Message::RawCaptureStopped(path));
                     }
-                    Some(Message::VinDetected(vin)) => {
-                        handle_vin_detected(&mut state, &vin, &database, &obd_tx);
+                    Some(Message::VinDetected(vin, matched)) => {
+                        handle_vin_detected(&mut state, &vin, matched, &database, &obd_tx);
                     }
                     Some(Message::NhtsaResult(vin, nhtsa)) => {
                         handle_nhtsa_result(&mut state, &vin, nhtsa, &database);
@@ -1035,6 +1039,7 @@ async fn run_headless(
 fn handle_vin_detected(
     state: &mut AppState,
     vin: &str,
+    matched: Option<Box<obd2_db::models::VehicleInfo>>,
     database: &obd2_db::Database,
     tx: &mpsc::UnboundedSender<Message>,
 ) {
@@ -1052,6 +1057,21 @@ fn handle_vin_detected(
             tracing::warn!("Database error looking up VIN {}: {}", vin, e);
             return;
         }
+    }
+
+    // Prefer a matched core definition to a different car's cached metadata.
+    if let Some(mut info) = matched {
+        if let Some(code) = &info.engine_family_code {
+            match database.get_engine_family_code_id(code) {
+                Ok(id) => info.engine_family_id = id,
+                Err(err) => tracing::warn!("Engine family lookup failed for {code}: {err}"),
+            }
+        }
+        if let Err(err) = database.upsert_vehicle(&info) {
+            tracing::warn!("Failed to cache the vehicle from core: {err}");
+        }
+        apply_vehicle_info(state, *info, database);
+        return;
     }
 
     // 2. Try VIN pattern match

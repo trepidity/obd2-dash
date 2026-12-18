@@ -177,7 +177,36 @@ pub async fn prepare_session<A: Adapter>(
     let identity = acquire_identity(session, EXTRA_VIN_READS).await;
     let _ = tx.send(Message::FaultIdentity(identity.vin.clone()));
     if let Some(vin) = identity.vin.as_ref() {
-        let _ = tx.send(Message::VinDetected(vin.clone()));
+        // A VIN pattern copied from the demo vehicle would also copy its
+        // transmission. The matched R53 spec only identifies the powertrain.
+        let matched = session.vehicle().and_then(|vehicle| {
+            let spec = vehicle.spec.as_ref()?;
+            let engine = &spec.identity.engine;
+            if engine.code != "W11B16" {
+                return None;
+            }
+            let year = vehicle.decoded_vin.as_ref()?.year?;
+            tracing::info!(
+                "Core identified {} ({}, model year {year})",
+                spec.identity.name,
+                engine.code
+            );
+            Some(Box::new(obd2_db::models::VehicleInfo {
+                vin: vin.clone(),
+                year: Some(year),
+                make: spec.identity.makes.first().cloned(),
+                model: Some("Cooper S (R53)".into()),
+                trim: None,
+                engine_family_code: Some(engine.code.clone()),
+                engine_family_id: None,
+                transmission_type: None,
+                drive_type: Some("FWD".into()),
+                fuel_type: Some(engine.fuel_type.clone()),
+                displacement_l: Some(engine.displacement_l),
+                cylinders: Some(i32::from(engine.cylinders)),
+            }))
+        });
+        let _ = tx.send(Message::VinDetected(vin.clone(), matched));
     }
     emit_session_state(session, tx, &mut last_connection);
     emit_discovery(session, tx, &mut last_discovery);

@@ -389,6 +389,8 @@ where
     pub async fn connect(&mut self) -> Result<()> {
         self.snapshot.mode = ModeState::Connecting;
         self.snapshot.connection = ConnectionMetadata::default();
+        self.snapshot.vehicle_name = None;
+        self.snapshot.vehicle_alerts = Default::default();
         self.snapshot.adapter_voltage = None;
         self.snapshot.signals = std::sync::Arc::new(Default::default());
         // Keep an interrupted scan visible throughout reconnect. Only reuse
@@ -451,6 +453,14 @@ where
         }
         self.snapshot.connection.vin = identity.vin.clone();
         self.snapshot.connection.vin_source = vin_source;
+        if let Some(spec) = new_session
+            .session
+            .spec()
+            .filter(|s| s.identity.engine.code == "W11B16")
+        {
+            self.snapshot.vehicle_name =
+                Some(format!("{} · {}", spec.identity.name, spec.identity.engine.code).into());
+        }
         let Some(vin) = identity.vin.clone() else {
             self.vin = None;
             self.context = None;
@@ -1215,9 +1225,7 @@ where
             let outcome = if initial == CapabilityOutcome::Unverified {
                 match self.read_pid_probe(pid).await {
                     Ok(value) => {
-                        let mut signals = (*self.snapshot.signals).clone();
-                        signals.insert(descriptor.key.request_id.clone(), value);
-                        self.snapshot.signals = std::sync::Arc::new(signals);
+                        self.record_standard_signal(pid, &descriptor.key.request_id, value);
                         CapabilityOutcome::Supported
                     }
                     Err(super::verifier::ProbeError::UnsupportedPid)
@@ -1432,9 +1440,7 @@ where
             let pid = parse_standard_pid(&key.request_id)?;
             match self.read_pid_probe(pid).await {
                 Ok(value) => {
-                    let mut signals = (*self.snapshot.signals).clone();
-                    signals.insert(key.request_id.clone(), value);
-                    self.snapshot.signals = std::sync::Arc::new(signals);
+                    self.record_standard_signal(pid, &key.request_id, value);
                     self.snapshot.sample_at = Some(Instant::now());
                     self.publish();
                     did_work = true;
@@ -1485,9 +1491,7 @@ where
             if let Ok(value) = result {
                 // §9.1 step 5: a successful verification publishes its value
                 // immediately rather than waiting for the next telemetry pass.
-                let mut signals = (*self.snapshot.signals).clone();
-                signals.insert(key.request_id.clone(), value);
-                self.snapshot.signals = std::sync::Arc::new(signals);
+                self.record_standard_signal(pid, &key.request_id, value);
             }
             if let Some(persistence) = self.persistence.as_mut() {
                 persistence.observe(
@@ -1545,6 +1549,25 @@ where
         self.read_pid_probe(pid)
             .await
             .map_err(|error| anyhow!("PID {:02X} failed: {error:?}", pid.0))
+    }
+
+    fn record_standard_signal(&mut self, pid: Pid, key: &str, value: f64) {
+        if self.snapshot.signals.get(key) == Some(&value) {
+            return;
+        }
+        std::sync::Arc::make_mut(&mut self.snapshot.signals).insert(key.to_owned(), value);
+        if self.snapshot.vehicle_name.is_some() {
+            let alert = self
+                .session
+                .as_ref()
+                .and_then(|session| session.evaluate_threshold(pid, value));
+            if let Some(alert) = alert {
+                std::sync::Arc::make_mut(&mut self.snapshot.vehicle_alerts)
+                    .insert(pid.0, alert.message);
+            } else if self.snapshot.vehicle_alerts.contains_key(&pid.0) {
+                std::sync::Arc::make_mut(&mut self.snapshot.vehicle_alerts).remove(&pid.0);
+            }
+        }
     }
 
     async fn read_pid_probe(

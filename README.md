@@ -50,7 +50,7 @@ A real-time OBD-II vehicle diagnostics TUI dashboard built with Rust. Connects t
 - **Sparkline histories**: Rolling 30-second trend graphs for RPM, speed, throttle, and load
 - **Interactive panels**: Tab between widgets, arrow-key select items, Enter for detail popups
 - **Mock mode**: Built-in vehicle simulator with realistic drive patterns, warmup cycles, and DTC scenarios for demo/development without hardware
-- **Vehicle profiles**: Pre-configured profiles for a 2006 MINI Cooper S (W11B16) and 2004 Chevy 2500HD Duramax (LLY) with engine-family-specific thresholds
+- **Vehicle profiles**: Pre-configured profiles for a 2006 MINI Cooper S (R53, W11B16) and 2004 Chevy 2500HD Duramax (LLY) with engine-family-specific thresholds
 - **BLE connectivity**: Connect to ELM327/STN adapters over Bluetooth Low Energy in addition to USB serial, with a built-in device scanner/picker
 - **Driving behavior**: Real-time smoothness scoring, hard brake detection, and jackrabbit start tracking
 - **Debug log viewer**: In-app scrollable log overlay (`l` key) backed by a 2000-line ring buffer
@@ -76,7 +76,7 @@ cargo build --release
 cargo run -- --mock
 
 # Mock with a specific vehicle profile
-cargo run -- --mock --mock-vehicle mini
+cargo run -- --mock --mock-vehicle r53  # mini is also accepted
 cargo run -- --mock --mock-vehicle chevy
 
 # Real ELM327 adapter (auto-detect port)
@@ -101,7 +101,7 @@ Options:
       --ble-name <NAME>            BLE adapter name filter
       --ble-scan-secs <SECS>       BLE scan timeout in seconds [default: 5]
       --mock                       Use mock data instead of a real adapter
-      --mock-vehicle <PROFILE>     Mock vehicle: mini, chevy, or generic [default: generic]
+      --mock-vehicle <PROFILE>     Mock vehicle: mini (alias r53), chevy, honda, or generic [default: generic]
       --poll-ms <MS>               Polling interval in milliseconds [default: 250]
       --db-path <PATH>             SQLite database path [default: obd2-dash.db]
       --headless                   Non-interactive stdout mode

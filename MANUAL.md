@@ -66,7 +66,7 @@ Mock mode provides a full simulation of a running vehicle, including realistic w
 cargo run -- --mock
 
 # 2006 MINI Cooper S (supercharged 1.6L I4)
-cargo run -- --mock --mock-vehicle mini
+cargo run -- --mock --mock-vehicle r53  # mini is also accepted
 
 # 2004 Chevy 2500HD Duramax (turbo 6.6L V8 diesel)
 cargo run -- --mock --mock-vehicle chevy
@@ -664,7 +664,12 @@ Some key defaults out of the box:
 
 ### Pre-Configured Vehicles
 
-**2006 MINI Cooper S**
+**2006 MINI Cooper S (R53)**
+
+Core identifies the US 2006 hatchback by its `WMWRE335` prefix and year code `6`. The dashboard uses the W11B16 settings for standard OBD-II diagnostics. The adapter detects the bus and queries supported PIDs. The base Cooper, convertible and GP have different descriptors. MINI-specific module commands are unverified and remain disabled.
+
+Run `cargo run -- --mock --mock-vehicle r53` to inspect the existing manual demo car. Identification alone does not establish a real car’s transmission.
+
 - VIN: `WMWRE33546T000001`
 - Engine: W11B16 -- 1.6L Supercharged I4
 - Transmission: Manual 6-speed
@@ -979,7 +984,7 @@ OPTIONS:
             Use mock data instead of a real OBD2 adapter
 
         --mock-vehicle <PROFILE>
-            Mock vehicle profile: mini, chevy, or generic [default: generic]
+            Mock vehicle profile: mini (alias r53), chevy, honda, or generic [default: generic]
 
         --poll-ms <MS>
             Polling interval in milliseconds [default: 250]

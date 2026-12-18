@@ -264,7 +264,11 @@ impl From<&RunnerSnapshot> for DiagnosticSnapshot {
             mode: mode_dto(&snapshot.mode),
             capability_state: capability_state_dto(snapshot),
             foreground_result: None,
-            vehicle: "OBD-II".to_string(),
+            vehicle: snapshot
+                .vehicle_name
+                .as_deref()
+                .unwrap_or("OBD-II")
+                .to_string(),
             vin: snapshot
                 .connection
                 .vin
@@ -840,6 +844,9 @@ fn capability_status(snapshot: &RunnerSnapshot) -> &'static str {
 
 fn alerts(snapshot: &RunnerSnapshot, connection_state: ConnectionStateDto) -> Vec<String> {
     let mut alerts = Vec::new();
+    if connection_state == ConnectionStateDto::Live {
+        alerts.extend(snapshot.vehicle_alerts.values().cloned());
+    }
     match connection_state {
         ConnectionStateDto::Stale => alerts.push(
             "vehicle telemetry is stale; displayed signal values are last observed".to_string(),

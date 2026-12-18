@@ -166,6 +166,9 @@ pub struct RunnerSnapshot {
     pub mode: ModeState,
     pub capability: CapabilityState,
     pub connection: ConnectionMetadata,
+    /// Identity and current threshold alerts from a standard-only vehicle spec.
+    pub vehicle_name: Option<Arc<str>>,
+    pub vehicle_alerts: Arc<BTreeMap<u8, String>>,
     /// Profile selected by the runner. A manually confirmed profile remains
     /// explicit so presentation consumers do not infer it from a VIN string.
     pub selected_profile: Option<ProfileId>,
@@ -186,6 +189,8 @@ impl RunnerSnapshot {
                 verification: CapabilityVerification::Verifying { remaining: 0 },
             },
             connection: ConnectionMetadata::default(),
+            vehicle_name: None,
+            vehicle_alerts: Arc::default(),
             selected_profile: None,
             profile_manually_confirmed: false,
             adapter_voltage: None,

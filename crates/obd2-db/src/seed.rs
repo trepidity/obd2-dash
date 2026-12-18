@@ -429,13 +429,13 @@ fn seed_vehicles(db: &Database) -> Result<()> {
     let lsy_id = require_engine_family(db, "LSY")?;
     let f23a1_id = require_engine_family(db, "F23A1")?;
 
-    // 2006 MINI Cooper S
+    // 2006 MINI Cooper S (R53). The manual gearbox belongs to this mock only.
     db.upsert_vehicle(&VehicleInfo {
         vin: "WMWRE33546T000001".to_string(),
         year: Some(2006),
         make: Some("MINI".to_string()),
-        model: Some("Cooper S".to_string()),
-        trim: Some("S".to_string()),
+        model: Some("Cooper S (R53)".to_string()),
+        trim: None,
         engine_family_id: Some(w11_id),
         engine_family_code: Some("W11B16".to_string()),
         transmission_type: Some("Manual".to_string()),
@@ -1259,7 +1259,7 @@ fn rpm_coolant_overrides(
 
 impl Database {
     /// Look up engine family id by family code.
-    pub(crate) fn get_engine_family_code_id(&self, family_code: &str) -> Result<Option<i64>> {
+    pub fn get_engine_family_code_id(&self, family_code: &str) -> Result<Option<i64>> {
         let mut stmt = self
             .conn
             .prepare("SELECT id FROM engine_families WHERE family_code = ?1")?;
