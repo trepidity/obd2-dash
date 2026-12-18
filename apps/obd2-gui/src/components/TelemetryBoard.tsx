@@ -132,6 +132,15 @@ function runtimeStateForTile(signal: SignalSnapshot | undefined): StateKind {
   return "ok";
 }
 
+// A fresh sample from another PID does not establish that either gauge is current.
+export function liveHeadline(snapshot: DiagnosticSnapshot, key: "010C" | "010D"): boolean {
+  if (!snapshot.telemetry_fresh) return false;
+  const signal = snapshot.signals.find((item) => item.key === key);
+  if (signal) return signal.state === "ok" && signal.value != null;
+  // Replay and preview snapshots can carry only the summary measurements.
+  return snapshot.sample_at_unix_ms == null;
+}
+
 function criticalTiles(snapshot: DiagnosticSnapshot, signals: SignalSnapshot[], unitMode: TelemetryUnitMode): CriticalTile[] {
   const coolant = signalByKey(signals, ["0105", "sae.coolant_temp", "coolant_temp", "generic_coolant", "gas_coolant"]);
   const map = signalByKey(signals, ["010B", "sae.intake_map", "map_absolute", "generic_map", "gas_map"]);
@@ -139,6 +148,8 @@ function criticalTiles(snapshot: DiagnosticSnapshot, signals: SignalSnapshot[], 
   const mil = snapshot.statuses.find((status) => status.label === "MIL");
   const dtcs = snapshot.statuses.find((status) => status.label === "DTCs");
   const adapterVoltage = snapshot.voltage;
+  const rpmLive = liveHeadline(snapshot, "010C");
+  const speedLive = liveHeadline(snapshot, "010D");
 
   return [
     {
@@ -147,8 +158,8 @@ function criticalTiles(snapshot: DiagnosticSnapshot, signals: SignalSnapshot[], 
       value: adapterVoltage == null ? "unavailable" : `${adapterVoltage.toFixed(1)} V`,
       state: adapterVoltage == null ? "muted" : "ok",
     },
-    { key: "rpm", label: "Engine RPM", value: snapshot.rpm.toString(), state: "ok" },
-    { key: "speed", label: "Speed", value: `${snapshot.speed_mph} mph`, state: "ok" },
+    { key: "rpm", label: "Engine RPM", value: rpmLive ? snapshot.rpm.toString() : "--", state: rpmLive ? "ok" : "muted" },
+    { key: "speed", label: "Speed", value: speedLive ? `${snapshot.speed_mph} mph` : "--", state: speedLive ? "ok" : "muted" },
     {
       key: "coolant",
       label: "Coolant",

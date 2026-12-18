@@ -395,6 +395,7 @@ where
         self.snapshot.adapter_voltage = None;
         self.snapshot.signals = Default::default();
         self.snapshot.structured_pids = Default::default();
+        self.snapshot.cached_pids = Default::default();
         // Keep an interrupted scan visible throughout reconnect. Only reuse
         // vehicle data after the new session has confirmed the same VIN.
         if self.snapshot.diagnostic.completed {
@@ -1271,6 +1272,11 @@ where
             };
             self.publish();
         }
+        // A cancel can arrive during the final serial request.
+        self.process_control_boundary().await?;
+        if matches!(self.snapshot.mode, ModeState::ShuttingDown) {
+            return Ok(());
+        }
         if self.foreground_cancel_requested {
             self.finish_foreground();
             return Ok(());
@@ -1287,6 +1293,7 @@ where
         }
         self.capabilities = staged;
         self.snapshot.structured_pids = Default::default();
+        self.snapshot.cached_pids = Default::default();
         self.snapshot.vehicle_alerts = Default::default();
         std::sync::Arc::make_mut(&mut self.snapshot.signals)
             .retain(|key, _| parse_standard_pid(key).is_err());
@@ -1464,6 +1471,9 @@ where
             return Ok(true);
         }
 
+        // Newly demoted requests cannot be retried in this cycle, even
+        // if the remaining serial work takes longer than their backoff.
+        let verifier_cutoff = Instant::now();
         let plan = self
             .scheduler
             .plan_cycle(self.cycle, &ViewId::Gauges, &self.capabilities);
@@ -1513,11 +1523,13 @@ where
                     self.invalidate_vehicle_alert(pid);
                     self.capabilities
                         .insert(key.clone(), CapabilityOutcome::Unverified);
-                    if self.snapshot.structured_pids.contains_key(&pid.0) {
-                        std::sync::Arc::make_mut(&mut self.snapshot.structured_pids).remove(&pid.0);
+                    if self.snapshot.structured_pids.contains_key(&pid.0)
+                        || self.snapshot.signals.contains_key(&key.request_id)
+                    {
+                        std::sync::Arc::make_mut(&mut self.snapshot.cached_pids)
+                            .insert(key.request_id.clone());
                     }
-                    // A prior successful verifier entry must become eligible again.
-                    self.verifier.insert(key.clone(), Tier::A, None);
+                    self.verifier.demote(key.clone(), pid_tier(pid.0).0);
                     self.update_verification_status();
                     if let Some(persistence) = self.persistence.as_mut() {
                         persistence.observe(
@@ -1535,7 +1547,11 @@ where
 
         did_work |= self.poll_profile_display_signals().await?;
 
-        let Some(key) = self.verifier.next(Instant::now(), &ViewId::Gauges).cloned() else {
+        let Some(key) = self
+            .verifier
+            .next(verifier_cutoff, &ViewId::Gauges)
+            .cloned()
+        else {
             return self.finish_poll_cycle(did_work);
         };
         let pid = parse_standard_pid(&key.request_id)?;
@@ -1549,6 +1565,15 @@ where
                 // §9.1 step 5: a successful verification publishes its value
                 // immediately rather than waiting for the next telemetry pass.
                 self.record_standard_signal(pid, &key.request_id, value, true);
+            } else if classification.outcome == CapabilityOutcome::Unsupported
+                && self.snapshot.cached_pids.contains(&key.request_id)
+            {
+                std::sync::Arc::make_mut(&mut self.snapshot.cached_pids).remove(&key.request_id);
+                if self.snapshot.structured_pids.contains_key(&pid.0) {
+                    std::sync::Arc::make_mut(&mut self.snapshot.structured_pids).remove(&pid.0);
+                } else {
+                    std::sync::Arc::make_mut(&mut self.snapshot.signals).remove(&key.request_id);
+                }
             }
             if let Some(persistence) = self.persistence.as_mut() {
                 persistence.observe(
@@ -1606,6 +1631,9 @@ where
     }
 
     fn record_standard_signal(&mut self, pid: Pid, key: &str, value: Value, reverified: bool) {
+        if reverified && self.snapshot.cached_pids.contains(key) {
+            std::sync::Arc::make_mut(&mut self.snapshot.cached_pids).remove(key);
+        }
         let Value::Scalar(value) = value else {
             let previous = self
                 .snapshot

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -176,6 +176,8 @@ pub struct RunnerSnapshot {
     /// Adapter-reported supply voltage from `ATRV`, not SAE PID 01 42.
     pub adapter_voltage: Option<f64>,
     pub signals: Arc<BTreeMap<String, f64>>,
+    /// Last-known readings awaiting re-verification, even while other PIDs are live.
+    pub cached_pids: Arc<BTreeSet<String>>,
     /// Mode 01 bitfields and states are not numeric gauges or recording frames.
     pub structured_pids: Arc<BTreeMap<u8, Arc<obd2_core::protocol::enhanced::Value>>>,
     pub diagnostic: Arc<DiagnosticResult>,
@@ -198,6 +200,7 @@ impl RunnerSnapshot {
             adapter_voltage: None,
             signals: Arc::new(BTreeMap::new()),
             structured_pids: Arc::default(),
+            cached_pids: Arc::default(),
             diagnostic: Arc::new(DiagnosticResult::default()),
             sample_at: None,
         }

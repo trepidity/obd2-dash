@@ -24,7 +24,7 @@ import {
   Zap,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { TelemetryBoard } from "./components/TelemetryBoard";
+import { liveHeadline, TelemetryBoard } from "./components/TelemetryBoard";
 import { fallbackSnapshot, gasNoTurboSnapshot, genericObdSnapshot, transmissionSnapshot } from "./mockData";
 import type {
   CapabilitySection,
@@ -1061,7 +1061,9 @@ function StatusStrip({
         }
       : item,
   );
-  const telemetryValueClass = snapshot.telemetry_fresh ? "text-emerald-300" : "text-amber-300";
+  const rpmLive = liveHeadline(snapshot, "010C");
+  const speedLive = liveHeadline(snapshot, "010D");
+  const telemetryValueClass = rpmLive ? "text-emerald-300" : "text-amber-300";
   const connectionValueClass = snapshot.connection_state === "live"
     ? "text-cyan-200"
     : snapshot.connection_state === "stale" || snapshot.connection_state === "reconnecting"
@@ -1079,13 +1081,13 @@ function StatusStrip({
       <div className="rounded-md border border-zinc-800 bg-zinc-900/60 px-3 py-2">
         <div className="text-[11px] text-zinc-400">Engine RPM</div>
         <div className={`mt-1 text-lg font-semibold ${telemetryValueClass}`}>
-          {snapshot.telemetry_fresh ? snapshot.rpm : "--"}
+          {rpmLive ? snapshot.rpm : "--"}
         </div>
       </div>
       <div className="rounded-md border border-zinc-800 bg-zinc-900/60 px-3 py-2">
         <div className="text-[11px] text-zinc-400">Speed</div>
-        <div className={`mt-1 text-lg font-semibold ${snapshot.telemetry_fresh ? "text-zinc-100" : "text-amber-300"}`}>
-          {snapshot.telemetry_fresh ? `${snapshot.speed_mph} mph` : "--"}
+        <div className={`mt-1 text-lg font-semibold ${speedLive ? "text-zinc-100" : "text-amber-300"}`}>
+          {speedLive ? `${snapshot.speed_mph} mph` : "--"}
         </div>
       </div>
       <div className="rounded-md border border-zinc-800 bg-zinc-900/60 px-3 py-2">

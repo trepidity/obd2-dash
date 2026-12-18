@@ -45,6 +45,20 @@ impl Verifier {
     }
 
     pub fn insert(&mut self, key: CapabilityKey, tier: Tier, view: Option<ViewId>) {
+        self.schedule(key, tier, view, Instant::now());
+    }
+
+    pub(super) fn demote(&mut self, key: CapabilityKey, tier: Tier) {
+        self.schedule(key, tier, None, Instant::now() + backoff(0));
+    }
+
+    fn schedule(
+        &mut self,
+        key: CapabilityKey,
+        tier: Tier,
+        view: Option<ViewId>,
+        next_due: Instant,
+    ) {
         self.entries.insert(
             key,
             Entry {
@@ -52,7 +66,7 @@ impl Verifier {
                 view,
                 attempts: 0,
                 no_data: 0,
-                next_due: Instant::now(),
+                next_due,
                 outcome: CapabilityOutcome::Unverified,
             },
         );

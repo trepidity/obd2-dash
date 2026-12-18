@@ -262,8 +262,8 @@ impl From<&RunnerSnapshot> for DiagnosticSnapshot {
             }
         }
         append_profile_derived_signals(snapshot, &mut signals);
-        if !telemetry_fresh {
-            mark_signals_cached(&mut signals);
+        if !telemetry_fresh || !snapshot.cached_pids.is_empty() {
+            mark_signals_cached(&mut signals, snapshot, telemetry_fresh);
         }
         let capability_sections = capability_sections(&signals);
         let alerts = alerts(snapshot, connection_state);
@@ -334,7 +334,10 @@ impl From<&RunnerSnapshot> for DiagnosticSnapshot {
                     value: capability_label(snapshot),
                     state: capability_status(snapshot).to_string(),
                 },
-                mil_status(snapshot, telemetry_fresh),
+                mil_status(
+                    snapshot,
+                    telemetry_fresh && !snapshot.cached_pids.contains("0101"),
+                ),
             ],
             alerts,
             dtc_scan_complete: snapshot.diagnostic.completed
@@ -619,21 +622,20 @@ fn profile_or_standard_signal(snapshot: &RunnerSnapshot, key: &str, value: f64) 
     }
 }
 
-fn mark_signals_cached(signals: &mut [SignalSnapshot]) {
-    for signal in signals
-        .iter_mut()
-        .filter(|signal| signal.value.is_some() || signal.text_value.is_some())
-    {
-        signal.state = "cached".to_string();
-        if !signal
-            .provenance
-            .iter()
-            .any(|item| item == "last observed; connection is not fresh")
-        {
-            signal
-                .provenance
-                .push("last observed; connection is not fresh".to_string());
+fn mark_signals_cached(signals: &mut [SignalSnapshot], snapshot: &RunnerSnapshot, fresh: bool) {
+    for signal in signals {
+        if signal.value.is_none() && signal.text_value.is_none() {
+            continue;
         }
+        let reason = if snapshot.cached_pids.contains(&signal.key) {
+            "Last reading retained after a failed vehicle request"
+        } else if !fresh {
+            "last observed; connection is not fresh"
+        } else {
+            continue;
+        };
+        signal.state = "cached".into();
+        signal.provenance.insert(0, reason.into());
     }
 }
 
@@ -716,6 +718,9 @@ fn derived_input_value<'a>(
     signals: &'a [SignalSnapshot],
     input: &'a str,
 ) -> Option<(&'a str, f64)> {
+    if snapshot.cached_pids.contains(input) {
+        return None;
+    }
     if let Some(value) = snapshot.signals.get(input) {
         return Some((input, *value));
     }
@@ -724,6 +729,9 @@ fn derived_input_value<'a>(
         .and_then(|pid| u8::from_str_radix(pid, 16).ok())
         .map(|pid| format!("01{pid:02X}"));
     if let Some(key) = standard_key.as_deref() {
+        if snapshot.cached_pids.contains(key) {
+            return None;
+        }
         if let Some(value) = snapshot.signals.get(key) {
             return Some((input, *value));
         }

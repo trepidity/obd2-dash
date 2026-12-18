@@ -382,11 +382,12 @@ fn write_snapshot(
     snapshot: &RunnerSnapshot,
 ) -> std::io::Result<()> {
     let offset_ms = started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
-    if let Some(voltage) = snapshot.signals.get("0142") {
-        writer.write_voltage(offset_ms, *voltage)?;
-    }
     for (key, value) in snapshot.signals.iter() {
+        if snapshot.cached_pids.contains(key) {
+            continue;
+        }
         if key == "0142" {
+            writer.write_voltage(offset_ms, *value)?;
             continue;
         }
         let Some(pid) = key
