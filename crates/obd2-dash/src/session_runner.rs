@@ -148,7 +148,7 @@ pub async fn prepare_session<A: Adapter>(
     session: &mut Session<A>,
     config: SessionRunnerConfig,
     tx: &mpsc::UnboundedSender<Message>,
-) -> Result<PreparedSession, String> {
+) -> Result<PreparedSession, Obd2Error> {
     let mut last_connection: Option<ConnectionState> = None;
     let mut last_discovery: Option<DiscoveryState> = None;
 
@@ -157,19 +157,8 @@ pub async fn prepare_session<A: Adapter>(
         ConnectionState::ProtocolNegotiating,
     ));
 
-    match session.initialize().await {
-        Ok(info) => {
-            let _ = tx.send(Message::AdapterDetected(info.clone()));
-        }
-        Err(e) => {
-            let msg = format!("Init failed: {e}");
-            let _ = tx.send(Message::ConnectionStatus(ConnectionState::Error(
-                msg.clone(),
-            )));
-            let _ = tx.send(Message::Error(msg));
-            return Err(format!("Init failed: {e}"));
-        }
-    }
+    let info = session.initialize().await?;
+    let _ = tx.send(Message::AdapterDetected(info));
 
     emit_session_state(session, tx, &mut last_connection);
     emit_discovery(session, tx, &mut last_discovery);
@@ -371,7 +360,16 @@ pub async fn run_session_task<A: Adapter>(
     capture_handle: CaptureHandle,
     diagnostic_rx: mpsc::UnboundedReceiver<DiagnosticCommand>,
 ) -> Result<(), String> {
-    let prepared = prepare_session(session, config, tx).await?;
+    let prepared = prepare_session(session, config, tx)
+        .await
+        .map_err(|error| {
+            let msg = format!("Could not initialize the diagnostic connection: {error}");
+            let _ = tx.send(Message::ConnectionStatus(ConnectionState::Error(
+                msg.clone(),
+            )));
+            let _ = tx.send(Message::Error(msg.clone()));
+            msg
+        })?;
     run_prepared_session(
         session,
         prepared,

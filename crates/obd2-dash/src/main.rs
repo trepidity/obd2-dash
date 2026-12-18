@@ -476,16 +476,18 @@ fn spawn_connect_and_poll(
 
                 const MAX_ATTEMPTS: u32 = 3;
                 let mut last_error = String::new();
+                let mut retry_delay = Duration::from_secs(1);
 
                 for attempt in 1..=MAX_ATTEMPTS {
                     if attempt > 1 {
                         tracing::info!(
-                            "Retrying serial connection (attempt {}/{})",
+                            "Retrying serial connection in {retry_delay:?} (attempt {}/{})",
                             attempt,
                             MAX_ATTEMPTS
                         );
                         let _ = tx.send(Message::ConnectionStatus(ConnectionState::Connecting));
-                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        tokio::time::sleep(retry_delay).await;
+                        retry_delay = Duration::from_secs(1);
                     }
 
                     let transport = match obd2_core::transport::serial::SerialTransport::new(
@@ -527,7 +529,14 @@ fn spawn_connect_and_poll(
                     let prepared = match prepare_session(&mut session, config, &tx).await {
                         Ok(prepared) => prepared,
                         Err(e) => {
-                            last_error = e;
+                            // On a warm R53 restart, one-second retries kept
+                            // K-line negotiation failing. Allow one quiet
+                            // interval after discovery fails, never on port I/O.
+                            if attempt == 1 && matches!(e, obd2_core::error::Obd2Error::Adapter(_))
+                            {
+                                retry_delay = Duration::from_secs(14);
+                            }
+                            last_error = format!("Could not initialize the diagnostic connection on {port_path}: {e}");
                             tracing::warn!("{} (attempt {}/{})", last_error, attempt, MAX_ATTEMPTS);
                             continue;
                         }
