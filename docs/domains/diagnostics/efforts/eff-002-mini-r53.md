@@ -2,7 +2,7 @@
 id: DASH-EFF-002
 type: effort
 domain: diagnostics
-status: closing
+status: building
 owner: Jared
 base: cec08eb1336473b3234b82354b7145c5402fb7d8
 review: yes
@@ -18,6 +18,7 @@ The 2006 MINI Cooper S R53 is recognized offline in core and the dashboard.
 
 ## Members
 - DASH-PLAN-002 — Shared R53 identification and dashboard integration — coded (cc66879)
+- 2026-12-18 — Live validation and corrections in Task 3 — building
 
 ## Closure
 - Review: gpt-6.3-astra, 2026-12-17. Ready to merge with fixes.
