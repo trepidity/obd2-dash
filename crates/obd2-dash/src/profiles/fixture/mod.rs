@@ -1,5 +1,5 @@
 use obd2_core::protocol::codec::BusFamily;
-use obd2_core::protocol::dtc::{Dtc, DtcStatus};
+use obd2_core::protocol::dtc::{decode_standard_dtcs, DtcStatus};
 use obd2_core::vehicle::{ModuleId, Protocol};
 
 use crate::profiles::model::{
@@ -204,25 +204,21 @@ fn decode_scalar_u16_centi(
 }
 
 fn decode_sae_pairs(payload: &[u8]) -> Result<Vec<DecodedDtc>, ProfileDecodeError> {
-    if !payload.len().is_multiple_of(2) {
-        return Err(ProfileDecodeError::PayloadTooShort {
+    let records = decode_standard_dtcs(payload, DtcStatus::Stored, None).map_err(|_| {
+        ProfileDecodeError::PayloadTooShort {
             expected: payload.len() + 1,
             got: payload.len(),
-        });
-    }
-
-    let mut out = Vec::new();
-    for pair in payload.chunks_exact(2) {
-        if pair == [0, 0] {
-            continue;
         }
-        let dtc = Dtc::from_bytes(pair[0], pair[1]);
+    })?;
+    let mut out = Vec::with_capacity(records.len());
+    for record in records {
+        let dtc = record.dtc;
         out.push(DecodedDtc {
             code: dtc.code,
             status: DtcStatus::Stored,
             status_raw: None,
             status_flags: Vec::new(),
-            raw: pair.to_vec(),
+            raw: record.raw.to_vec(),
             module: Some(ModuleId::new(ModuleKey::Ecm.canonical())),
             notes: Some("fixture sae2byte".to_string()),
         });

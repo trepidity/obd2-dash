@@ -1,4 +1,8 @@
-use std::fmt;
+pub use obd2_core::protocol::gm::{
+    apply_mth, select_rxd_raw, GmDecodeKind, GmEnhancedDecodeError, GmMth, GmOutputScale, GmRxd,
+    POSITIVE_MODE_22_READ_DATA_BY_ID,
+};
+use obd2_core::protocol::gm::{lly_signal, LlySignal};
 
 use obd2_core::adapter::RoutedRequest;
 use obd2_core::vehicle::{Protocol, VehicleSpec};
@@ -6,7 +10,6 @@ use obd2_core::vehicle::{Protocol, VehicleSpec};
 use crate::gm_class2::{class2_header, class2_routed_request, GmClass2Node};
 
 pub const MODE_22_READ_DATA_BY_ID: u8 = 0x22;
-pub const POSITIVE_MODE_22_READ_DATA_BY_ID: u8 = 0x62;
 pub const ECM_NODE: u8 = 0x10;
 pub const TCM_NODE: u8 = 0x18;
 pub const SELECTOR_01: &[u8] = &[0x01];
@@ -88,117 +91,6 @@ pub struct VehicleMatcher {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GmRxd {
-    pub raw: &'static str,
-    pub byte_index: usize,
-    pub bit_width: u8,
-}
-
-impl GmRxd {
-    pub const fn new(raw: &'static str, byte_index: usize, bit_width: u8) -> Self {
-        Self {
-            raw,
-            byte_index,
-            bit_width,
-        }
-    }
-
-    pub fn from_scangauge(raw: &'static str) -> Result<Self, GmEnhancedDecodeError> {
-        if raw.len() != 4 {
-            return Err(GmEnhancedDecodeError::InvalidRxd { raw });
-        }
-        let selector = parse_hex_byte(&raw[0..2])?;
-        let bit_width = parse_hex_byte(&raw[2..4])?;
-        let Some(byte_index) = selector.checked_sub(0x30) else {
-            return Err(GmEnhancedDecodeError::InvalidRxd { raw });
-        };
-        if bit_width != 8 && bit_width != 16 {
-            return Err(GmEnhancedDecodeError::UnsupportedRxdWidth { bit_width });
-        }
-        Ok(Self {
-            raw,
-            byte_index: byte_index as usize,
-            bit_width,
-        })
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GmMth {
-    pub raw: &'static str,
-    pub multiplier: i16,
-    pub divisor: i16,
-    pub offset: i16,
-}
-
-impl GmMth {
-    pub const fn new(raw: &'static str, multiplier: i16, divisor: i16, offset: i16) -> Self {
-        Self {
-            raw,
-            multiplier,
-            divisor,
-            offset,
-        }
-    }
-
-    pub fn from_scangauge(raw: &'static str) -> Result<Self, GmEnhancedDecodeError> {
-        if raw.len() != 12 {
-            return Err(GmEnhancedDecodeError::InvalidMth { raw });
-        }
-        let mut bytes = [0u8; 6];
-        for (index, byte) in bytes.iter_mut().enumerate() {
-            let start = index * 2;
-            *byte = parse_hex_byte(&raw[start..start + 2])?;
-        }
-        Ok(Self {
-            raw,
-            multiplier: i16::from_be_bytes([bytes[0], bytes[1]]),
-            divisor: i16::from_be_bytes([bytes[2], bytes[3]]),
-            offset: i16::from_be_bytes([bytes[4], bytes[5]]),
-        })
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GmOutputScale {
-    /// Converts the source's displayed unit into the definition's physical unit.
-    pub unit_multiplier: u16,
-}
-
-impl GmOutputScale {
-    pub const IDENTITY: Self = Self::new(1);
-
-    pub const fn new(unit_multiplier: u16) -> Self {
-        Self { unit_multiplier }
-    }
-
-    fn apply(self, value: f64, rxf: Option<&str>) -> f64 {
-        value * f64::from(self.unit_multiplier) / 10_f64.powi(i32::from(xgauge_decimal_places(rxf)))
-    }
-}
-
-fn xgauge_decimal_places(rxf: Option<&str>) -> u8 {
-    match rxf.and_then(|raw| raw.as_bytes().get(4)).copied() {
-        // Upper nibble of RXF Offset 2: 8 = value is 10x, 4 = value is 100x.
-        Some(b'8') => 1,
-        Some(b'4') => 2,
-        _ => 0,
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GmDecodeKind {
-    RxdMth {
-        rxd: GmRxd,
-        mth: GmMth,
-        output_scale: GmOutputScale,
-    },
-    RxdUnsigned {
-        rxd: GmRxd,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GmDidDefinition {
     pub did: u16,
     pub selector: &'static [u8],
@@ -210,7 +102,7 @@ pub struct GmDidDefinition {
     pub rxf: Option<&'static str>,
     pub rxd: Option<GmRxd>,
     pub raw_mth: Option<&'static str>,
-    pub decode: GmDecodeKind,
+    pub decode: LlySignal,
     pub confidence: Confidence,
     pub provenance: &'static [Provenance],
     pub evidence_id: Option<&'static str>,
@@ -297,67 +189,6 @@ pub struct GmDecodedValue<'a> {
     pub unit: &'static str,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum GmEnhancedDecodeError {
-    InvalidHexByte {
-        text: String,
-    },
-    InvalidRxd {
-        raw: &'static str,
-    },
-    InvalidMth {
-        raw: &'static str,
-    },
-    UnsupportedRxdWidth {
-        bit_width: u8,
-    },
-    PayloadTooShort {
-        did: u16,
-        rxd: &'static str,
-        needed: usize,
-        actual: usize,
-    },
-    MthZeroDivisor {
-        raw: &'static str,
-    },
-    MismatchedPositiveResponse {
-        expected_did: u16,
-        response_did: u16,
-    },
-}
-
-impl fmt::Display for GmEnhancedDecodeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidHexByte { text } => write!(f, "invalid hex byte {text:?}"),
-            Self::InvalidRxd { raw } => write!(f, "invalid ScanGauge RXD {raw}"),
-            Self::InvalidMth { raw } => write!(f, "invalid ScanGauge MTH {raw}"),
-            Self::UnsupportedRxdWidth { bit_width } => {
-                write!(f, "unsupported RXD width {bit_width} bits")
-            }
-            Self::PayloadTooShort {
-                did,
-                rxd,
-                needed,
-                actual,
-            } => write!(
-                f,
-                "payload for DID 0x{did:04X} is too short for RXD {rxd}: need {needed}, got {actual}"
-            ),
-            Self::MthZeroDivisor { raw } => write!(f, "ScanGauge MTH {raw} has zero divisor"),
-            Self::MismatchedPositiveResponse {
-                expected_did,
-                response_did,
-            } => write!(
-                f,
-                "positive response DID 0x{response_did:04X} does not match expected DID 0x{expected_did:04X}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for GmEnhancedDecodeError {}
-
 const ECM: GmClass2Node = GmClass2Node {
     node: ECM_NODE,
     label: "ECM/PCM",
@@ -366,16 +197,14 @@ const TCM: GmClass2Node = GmClass2Node {
     node: TCM_NODE,
     label: "TCM",
 };
-const RXD_3008: GmRxd = GmRxd::new("3008", 0, 8);
-const RXD_3010: GmRxd = GmRxd::new("3010", 0, 16);
-const MTH_TEMP_F: GmMth = GmMth::new("00090005FFD8", 9, 5, -40);
-const MTH_OIL_PSI: GmMth = GmMth::new("001D00320000", 29, 50, 0);
-const MTH_RAIL_KPSI: GmMth = GmMth::new("0091000A0000", 145, 10, 0);
-const OUTPUT_IDENTITY: GmOutputScale = GmOutputScale::IDENTITY;
-const OUTPUT_RAIL_PSI: GmOutputScale = GmOutputScale::new(1_000);
-const MTH_PERCENT: GmMth = GmMth::new("006400FF0000", 100, 255, 0);
-const MTH_PULSE_MS: GmMth = GmMth::new("00C800830000", 200, 131, 0);
-const MTH_BALANCE_MM3: GmMth = GmMth::new("00050020EC00", 5, 32, -5120);
+// All callers are const catalogue entries. A missing core conversion
+// makes the catalogue fail to compile instead of inventing a scale.
+const fn conversion(did: u16) -> LlySignal {
+    match lly_signal(did) {
+        Some(signal) => signal,
+        None => panic!("LLY catalogue entry lacks a core decoder"),
+    }
+}
 const PROV_SCANGAUGE: &[Provenance] = &[Provenance::ScanGaugePublished];
 const PROV_SCANGAUGE_LIVE: &[Provenance] =
     &[Provenance::ScanGaugePublished, Provenance::LiveObserved];
@@ -389,17 +218,13 @@ pub const LLY_ENHANCED_DIDS: &[GmDidDefinition] = &[
         selector: SELECTOR_01,
         module: TCM,
         name: "transmission temperature",
-        unit: "deg F",
+        unit: conversion(0x1940).unit,
         service: MODE_22_READ_DATA_BY_ID,
         txd: "6C18F122194001",
         rxf: Some("046205190640"),
-        rxd: Some(RXD_3008),
+        rxd: Some(conversion(0x1940).rxd()),
         raw_mth: Some("00090005FFD8"),
-        decode: GmDecodeKind::RxdMth {
-            rxd: RXD_3008,
-            mth: MTH_TEMP_F,
-            output_scale: OUTPUT_IDENTITY,
-        },
+        decode: conversion(0x1940),
         confidence: Confidence::Community,
         provenance: PROV_SCANGAUGE,
         evidence_id: None,
@@ -413,17 +238,13 @@ pub const LLY_ENHANCED_DIDS: &[GmDidDefinition] = &[
         selector: SELECTOR_01,
         module: ECM,
         name: "oil pressure",
-        unit: "psi",
+        unit: conversion(0x1470).unit,
         service: MODE_22_READ_DATA_BY_ID,
         txd: "6C10F122147001",
         rxf: Some("046205140670"),
-        rxd: Some(RXD_3008),
+        rxd: Some(conversion(0x1470).rxd()),
         raw_mth: Some("001D00320000"),
-        decode: GmDecodeKind::RxdMth {
-            rxd: RXD_3008,
-            mth: MTH_OIL_PSI,
-            output_scale: OUTPUT_IDENTITY,
-        },
+        decode: conversion(0x1470),
         confidence: Confidence::Community,
         provenance: PROV_SCANGAUGE,
         evidence_id: None,
@@ -437,17 +258,13 @@ pub const LLY_ENHANCED_DIDS: &[GmDidDefinition] = &[
         selector: SELECTOR_01,
         module: ECM,
         name: "desired fuel rail pressure",
-        unit: "psi",
+        unit: conversion(0x163D).unit,
         service: MODE_22_READ_DATA_BY_ID,
         txd: "6C10F122163D01",
         rxf: Some("04624516063D"),
-        rxd: Some(RXD_3008),
+        rxd: Some(conversion(0x163D).rxd()),
         raw_mth: Some("0091000A0000"),
-        decode: GmDecodeKind::RxdMth {
-            rxd: RXD_3008,
-            mth: MTH_RAIL_KPSI,
-            output_scale: OUTPUT_RAIL_PSI,
-        },
+        decode: conversion(0x163D),
         confidence: Confidence::LiveObserved,
         provenance: PROV_SCANGAUGE_LIVE,
         evidence_id: None,
@@ -461,17 +278,13 @@ pub const LLY_ENHANCED_DIDS: &[GmDidDefinition] = &[
         selector: SELECTOR_01,
         module: ECM,
         name: "actual fuel rail pressure",
-        unit: "psi",
+        unit: conversion(0x163E).unit,
         service: MODE_22_READ_DATA_BY_ID,
         txd: "6C10F122163E01",
         rxf: Some("04624516063E"),
-        rxd: Some(RXD_3008),
+        rxd: Some(conversion(0x163E).rxd()),
         raw_mth: Some("0091000A0000"),
-        decode: GmDecodeKind::RxdMth {
-            rxd: RXD_3008,
-            mth: MTH_RAIL_KPSI,
-            output_scale: OUTPUT_RAIL_PSI,
-        },
+        decode: conversion(0x163E),
         confidence: Confidence::LiveObserved,
         provenance: PROV_SCANGAUGE_LIVE,
         evidence_id: None,
@@ -485,17 +298,13 @@ pub const LLY_ENHANCED_DIDS: &[GmDidDefinition] = &[
         selector: SELECTOR_01,
         module: ECM,
         name: "VGT vane desired",
-        unit: "%",
+        unit: conversion(0x1540).unit,
         service: MODE_22_READ_DATA_BY_ID,
         txd: "6C10F122154001",
         rxf: Some("046205150640"),
-        rxd: Some(RXD_3008),
+        rxd: Some(conversion(0x1540).rxd()),
         raw_mth: Some("006400FF0000"),
-        decode: GmDecodeKind::RxdMth {
-            rxd: RXD_3008,
-            mth: MTH_PERCENT,
-            output_scale: OUTPUT_IDENTITY,
-        },
+        decode: conversion(0x1540),
         confidence: Confidence::LiveObserved,
         provenance: PROV_SCANGAUGE_LIVE,
         evidence_id: None,
@@ -509,17 +318,13 @@ pub const LLY_ENHANCED_DIDS: &[GmDidDefinition] = &[
         selector: SELECTOR_01,
         module: ECM,
         name: "VGT vane actual",
-        unit: "%",
+        unit: conversion(0x1543).unit,
         service: MODE_22_READ_DATA_BY_ID,
         txd: "6C10F122154301",
         rxf: Some("046205160643"),
-        rxd: Some(RXD_3008),
+        rxd: Some(conversion(0x1543).rxd()),
         raw_mth: Some("006400FF0000"),
-        decode: GmDecodeKind::RxdMth {
-            rxd: RXD_3008,
-            mth: MTH_PERCENT,
-            output_scale: OUTPUT_IDENTITY,
-        },
+        decode: conversion(0x1543),
         confidence: Confidence::LiveObserved,
         provenance: PROV_SCANGAUGE_LIVE,
         evidence_id: None,
@@ -533,17 +338,13 @@ pub const LLY_ENHANCED_DIDS: &[GmDidDefinition] = &[
         selector: SELECTOR_01,
         module: ECM,
         name: "fuel temperature",
-        unit: "deg F",
+        unit: conversion(0x114C).unit,
         service: MODE_22_READ_DATA_BY_ID,
         txd: "6C10F122114C01",
         rxf: None,
-        rxd: Some(RXD_3008),
+        rxd: Some(conversion(0x114C).rxd()),
         raw_mth: None,
-        decode: GmDecodeKind::RxdMth {
-            rxd: RXD_3008,
-            mth: MTH_TEMP_F,
-            output_scale: OUTPUT_IDENTITY,
-        },
+        decode: conversion(0x114C),
         confidence: Confidence::Verified,
         provenance: PROV_LIVE,
         evidence_id: Some("gm-fuel-temp-discovery-20260825-031325"),
@@ -573,13 +374,13 @@ pub const LLY_ENHANCED_DIDS: &[GmDidDefinition] = &[
         selector: SELECTOR_01,
         module: ECM,
         name: "barometric pressure",
-        unit: "kPa abs",
+        unit: conversion(0x1251).unit,
         service: MODE_22_READ_DATA_BY_ID,
         txd: "6C10F122125101",
         rxf: None,
-        rxd: Some(RXD_3008),
+        rxd: Some(conversion(0x1251).rxd()),
         raw_mth: None,
-        decode: GmDecodeKind::RxdUnsigned { rxd: RXD_3008 },
+        decode: conversion(0x1251),
         confidence: Confidence::LiveObserved,
         provenance: PROV_LIVE,
         evidence_id: None,
@@ -593,13 +394,13 @@ pub const LLY_ENHANCED_DIDS: &[GmDidDefinition] = &[
         selector: SELECTOR_01,
         module: ECM,
         name: "desired MAP",
-        unit: "kPa abs",
+        unit: conversion(0x1542).unit,
         service: MODE_22_READ_DATA_BY_ID,
         txd: "6C10F122154201",
         rxf: None,
-        rxd: Some(RXD_3008),
+        rxd: Some(conversion(0x1542).rxd()),
         raw_mth: None,
-        decode: GmDecodeKind::RxdUnsigned { rxd: RXD_3008 },
+        decode: conversion(0x1542),
         confidence: Confidence::Candidate,
         provenance: PROV_LIVE,
         evidence_id: None,
@@ -746,27 +547,14 @@ pub fn decode_did_value<'a>(
     definition: &'a GmDidDefinition,
     payload: &[u8],
 ) -> Result<GmDecodedValue<'a>, GmEnhancedDecodeError> {
-    let data = selected_mode22_data(definition, payload)?;
-    let (rxd, value) = match definition.decode {
-        GmDecodeKind::RxdMth {
-            rxd,
-            mth,
-            output_scale,
-        } => {
-            let raw = select_rxd_raw(definition.did, data, rxd)?;
-            let value = output_scale.apply(apply_mth(raw, mth)?, definition.rxf);
-            (raw, value)
-        }
-        GmDecodeKind::RxdUnsigned { rxd } => {
-            let raw = select_rxd_raw(definition.did, data, rxd)?;
-            (raw, raw as f64)
-        }
-    };
+    let sample = definition
+        .decode
+        .decode(definition.did, definition.selector, payload)?;
     Ok(GmDecodedValue {
         definition,
-        selected_raw: rxd,
-        value,
-        unit: definition.unit,
+        selected_raw: sample.raw,
+        value: sample.value,
+        unit: sample.unit,
     })
 }
 
@@ -774,50 +562,9 @@ pub fn selected_mode22_data<'a>(
     definition: &GmDidDefinition,
     payload: &'a [u8],
 ) -> Result<&'a [u8], GmEnhancedDecodeError> {
-    let mut data = payload;
-    if data.len() >= 3 && data[0] == POSITIVE_MODE_22_READ_DATA_BY_ID {
-        let response_did = u16::from_be_bytes([data[1], data[2]]);
-        if response_did != definition.did {
-            return Err(GmEnhancedDecodeError::MismatchedPositiveResponse {
-                expected_did: definition.did,
-                response_did,
-            });
-        }
-        data = &data[3..];
-    }
-    if !definition.selector.is_empty() && data.starts_with(definition.selector) {
-        data = &data[definition.selector.len()..];
-    }
-    Ok(data)
-}
-
-pub fn select_rxd_raw(did: u16, payload: &[u8], rxd: GmRxd) -> Result<u32, GmEnhancedDecodeError> {
-    let width_bytes = usize::from(rxd.bit_width) / 8;
-    let needed = rxd.byte_index + width_bytes;
-    if payload.len() < needed {
-        return Err(GmEnhancedDecodeError::PayloadTooShort {
-            did,
-            rxd: rxd.raw,
-            needed,
-            actual: payload.len(),
-        });
-    }
-
-    match rxd.bit_width {
-        8 => Ok(u32::from(payload[rxd.byte_index])),
-        16 => Ok(u32::from(u16::from_be_bytes([
-            payload[rxd.byte_index],
-            payload[rxd.byte_index + 1],
-        ]))),
-        bit_width => Err(GmEnhancedDecodeError::UnsupportedRxdWidth { bit_width }),
-    }
-}
-
-pub fn apply_mth(raw: u32, mth: GmMth) -> Result<f64, GmEnhancedDecodeError> {
-    if mth.divisor == 0 {
-        return Err(GmEnhancedDecodeError::MthZeroDivisor { raw: mth.raw });
-    }
-    Ok((raw as f64 * f64::from(mth.multiplier) / f64::from(mth.divisor)) + f64::from(mth.offset))
+    definition
+        .decode
+        .data(definition.did, definition.selector, payload)
 }
 
 const fn injector_pulse_width(
@@ -842,17 +589,13 @@ const fn injector_pulse_width(
         selector: SELECTOR_01,
         module: ECM,
         name,
-        unit: "ms",
+        unit: conversion(did).unit,
         service: MODE_22_READ_DATA_BY_ID,
         txd,
         rxf: Some(rxf),
-        rxd: Some(RXD_3010),
+        rxd: Some(conversion(did).rxd()),
         raw_mth: Some("00C800830000"),
-        decode: GmDecodeKind::RxdMth {
-            rxd: RXD_3010,
-            mth: MTH_PULSE_MS,
-            output_scale: OUTPUT_IDENTITY,
-        },
+        decode: conversion(did),
         confidence: Confidence::Community,
         provenance: PROV_SCANGAUGE,
         evidence_id: None,
@@ -885,17 +628,13 @@ const fn injector_balance(
         selector: SELECTOR_01,
         module: ECM,
         name,
-        unit: "mm3",
+        unit: conversion(did).unit,
         service: MODE_22_READ_DATA_BY_ID,
         txd,
         rxf: Some(rxf),
-        rxd: Some(RXD_3010),
+        rxd: Some(conversion(did).rxd()),
         raw_mth: Some("00050020EC00"),
-        decode: GmDecodeKind::RxdMth {
-            rxd: RXD_3010,
-            mth: MTH_BALANCE_MM3,
-            output_scale: OUTPUT_IDENTITY,
-        },
+        decode: conversion(did),
         confidence: Confidence::LiveObserved,
         provenance: PROV_SCANGAUGE_LIVE,
         evidence_id: None,
@@ -904,12 +643,6 @@ const fn injector_balance(
         range_suspect: false,
         notes: "Warm idle diagnostic value; RXF 0x8 places one decimal and offset is signed MTH word 0xEC00.",
     }
-}
-
-fn parse_hex_byte(text: &str) -> Result<u8, GmEnhancedDecodeError> {
-    u8::from_str_radix(text, 16).map_err(|_| GmEnhancedDecodeError::InvalidHexByte {
-        text: text.to_string(),
-    })
 }
 
 #[cfg(test)]

@@ -75,12 +75,7 @@ pub fn next_generation() -> u64 {
     GENERATION.fetch_add(1, Ordering::SeqCst)
 }
 
-pub fn validate_vin_charset(vin: &str) -> bool {
-    vin.len() == 17
-        && vin.bytes().all(
-            |byte| matches!(byte, b'A'..=b'H' | b'J'..=b'N' | b'P' | b'R'..=b'Z' | b'0'..=b'9'),
-        )
-}
+pub use obd2_core::vehicle::vin::validate_vin_charset;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IdentityOutcome {
@@ -92,8 +87,8 @@ pub async fn acquire_identity<A: Adapter>(
     session: &mut Session<A>,
     extra_reads: u8,
 ) -> IdentityOutcome {
-    let mut accepted_vin = match session.identify_vehicle_identity().await {
-        Ok(profile) => Some(profile.vin),
+    let mut accepted_vin = match session.read_vin().await {
+        Ok(vin) => Some(vin),
         Err(err) => {
             tracing::warn!("vehicle identity read failed: {err}");
             None
@@ -107,9 +102,10 @@ pub async fn acquire_identity<A: Adapter>(
                 Some(accepted) if accepted == &vin && validate_vin_charset(accepted) => {
                     confirmed = true;
                 }
-                None => {
-                    accepted_vin = Some(vin);
+                Some(accepted) if !validate_vin_charset(accepted) && validate_vin_charset(&vin) => {
+                    accepted_vin = Some(vin)
                 }
+                None => accepted_vin = Some(vin),
                 Some(_) => {}
             },
             Err(err) => {
@@ -133,6 +129,19 @@ pub async fn acquire_identity<A: Adapter>(
         IdentityConfidence::Single
     };
 
+    if confidence == IdentityConfidence::Corrupted {
+        return IdentityOutcome {
+            vin: None,
+            confidence,
+        };
+    }
+    if let Err(err) = session.install_vehicle_identity(vin.clone()) {
+        tracing::warn!("could not apply vehicle identity: {err}");
+        return IdentityOutcome {
+            vin: None,
+            confidence: IdentityConfidence::Unread,
+        };
+    }
     IdentityOutcome {
         vin: Some(vin),
         confidence,

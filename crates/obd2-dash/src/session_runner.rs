@@ -536,7 +536,10 @@ async fn poll_dtcs<A: Adapter>(
     obd2_core::session::diagnostics::dedup_dtcs(&mut scan.dtcs);
     apply_profile_dtc_notes(&mut scan.dtcs, &scan.profile_notes);
 
-    let _ = tx.send(Message::DtcUpdate(scan.dtcs));
+    // Keep the last known faults when no valid replacement was received.
+    if !scan.dtcs.is_empty() || crate::domain::dtc_scan_complete(&scan.entries) {
+        let _ = tx.send(Message::DtcUpdate(scan.dtcs));
+    }
     let _ = tx.send(Message::DiagnosticScanUpdate(scan.entries));
 }
 
@@ -572,7 +575,6 @@ async fn scan_standard_dtcs<A: Adapter>(session: &mut Session<A>) -> DtcScan {
             DiagnosticScanScope::Broadcast,
             service,
             Target::Broadcast,
-            None,
         )
         .await;
     }
@@ -590,7 +592,6 @@ async fn scan_standard_dtcs<A: Adapter>(session: &mut Session<A>) -> DtcScan {
                 scope.clone(),
                 service,
                 Target::Module(module.0.clone()),
-                Some(&module),
             )
             .await;
         }
@@ -845,19 +846,15 @@ async fn append_dtc_probe<A: Adapter>(
     scope: DiagnosticScanScope,
     service: DtcService,
     target: Target,
-    source_module: Option<&ModuleId>,
 ) {
-    let status = dtc_status_for_service(service);
-    let result = match session.raw_request(service.service_id(), &[], target).await {
-        Ok(data) => {
-            let mut dtcs = decode_dtc_bytes(&data, status);
-            if let Some(module) = source_module {
-                for dtc in &mut dtcs {
-                    dtc.source_module = Some(module.0.clone());
-                }
-            }
-            let count = dtcs.len();
-            scan.dtcs.append(&mut dtcs);
+    let result = match session
+        .read_standard_dtcs(service.service_id(), target)
+        .await
+    {
+        Ok(records) => {
+            let count = records.len();
+            scan.dtcs
+                .extend(records.into_iter().map(|record| record.dtc));
             if count == 0 {
                 DiagnosticScanResult::Empty
             } else {
@@ -941,29 +938,13 @@ impl GmClass2Backoff {
     }
 }
 
-fn dtc_status_for_service(service: DtcService) -> DtcStatus {
-    match service {
-        DtcService::Stored => DtcStatus::Stored,
-        DtcService::Pending => DtcStatus::Pending,
-        DtcService::Permanent => DtcStatus::Permanent,
-        DtcService::Profile { .. } => DtcStatus::Stored,
-    }
-}
-
+#[cfg(test)]
 fn decode_dtc_bytes(data: &[u8], status: DtcStatus) -> Vec<Dtc> {
-    let mut dtcs = Vec::new();
-    let mut i = 0;
-    while i + 1 < data.len() {
-        if data[i] == 0 && data[i + 1] == 0 {
-            i += 2;
-            continue;
-        }
-        let mut dtc = Dtc::from_bytes(data[i], data[i + 1]);
-        dtc.status = status;
-        dtcs.push(dtc);
-        i += 2;
-    }
-    dtcs
+    obd2_core::protocol::dtc::decode_standard_dtcs(data, status, None)
+        .unwrap()
+        .into_iter()
+        .map(|record| record.dtc)
+        .collect()
 }
 
 async fn poll_o2_monitoring<A: Adapter>(
@@ -1016,6 +997,21 @@ async fn handle_diagnostic_command<A: Adapter>(
             }
         }
         DiagnosticCommand::FetchFreezeFrame { dtc_code, pids } => {
+            let issue = match session.freeze_frame_dtc(0).await {
+                Ok(Some(cause)) if cause.code == dtc_code => None,
+                Ok(Some(cause)) => Some(format!(
+                    "The vehicle saved frame 0 for {}, not {dtc_code}.",
+                    cause.code
+                )),
+                Ok(None) => Some("The vehicle has no fault associated with frame 0.".into()),
+                Err(err) => Some(format!(
+                    "Could not read the fault for vehicle frame 0. {err}"
+                )),
+            };
+            if let Some(message) = issue {
+                let _ = tx.send(Message::FreezeFrameError(message));
+                return;
+            }
             let mut readings = Vec::new();
             for pid in &pids {
                 // Skip PIDs with no freeze-frame data.

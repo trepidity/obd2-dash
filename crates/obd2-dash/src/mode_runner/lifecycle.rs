@@ -19,9 +19,8 @@ use super::command::{
 };
 use super::diagnostic::{
     capability_outcome, execute_freeze_frame_pid, execute_profile_dtc_results,
-    execute_session_request, expand_dtc_requests, profile_dtc_outcome_request, request_plan,
-    resolve_fuel, DiagnosticPhase, DiagnosticRequest, RequestTarget, ServiceGates, StepErrorKind,
-    StepResult,
+    execute_session_request, expand_dtc_requests, request_plan, resolve_fuel, DiagnosticPhase,
+    DiagnosticRequest, RequestTarget, ServiceGates, StepErrorKind, StepResult,
 };
 use super::persistence::Persistence;
 use super::scheduler::{RequestDescriptor, Scheduler, Tier, ViewId};
@@ -442,6 +441,10 @@ where
         self.snapshot.connection.vin = identity.vin.clone();
         self.snapshot.connection.vin_source = vin_source;
         let Some(vin) = identity.vin.clone() else {
+            self.vin = None;
+            self.context = None;
+            self.persistence = None;
+            self.diagnostic_no_data.clear();
             let candidates = match new_session.session.supported_pids().await {
                 Ok(pids) if !pids.is_empty() => pids.into_iter().collect::<Vec<_>>(),
                 _ => vec![
@@ -541,6 +544,9 @@ where
         // The context covers everything but VIN, which must be compared
         // before it is overwritten — two same-model trucks share a context.
         let same_vehicle = self.vin.as_deref() == Some(vin.as_str());
+        if !same_vehicle {
+            self.diagnostic_no_data.clear();
+        }
         let context_unchanged = self.context.as_ref() == Some(&context);
         if !(same_vehicle && context_unchanged && self.verifier.unresolved(&ViewId::Gauges) > 0) {
             self.verifier = Verifier::new();
@@ -827,8 +833,39 @@ where
         Ok(())
     }
 
+    fn diagnostic_stopped(&self) -> bool {
+        self.foreground_cancel_requested || matches!(self.snapshot.mode, ModeState::ShuttingDown)
+    }
+
     async fn run_diagnostic(&mut self) -> Result<()> {
-        let (protocol, session_fuel, spec, modules) = {
+        let mut diagnostic = DiagnosticResult::default();
+        self.snapshot.diagnostic = Default::default();
+        let result = self.run_diagnostic_pass(&mut diagnostic).await;
+        if matches!(self.snapshot.mode, ModeState::ShuttingDown) {
+            return result;
+        }
+        if let Err(error) = &result {
+            diagnostic.dtc_issue = Some(format!(
+                "Adapter connection interrupted during diagnostics. {error}"
+            ));
+            self.session = None;
+            self.snapshot.mode = ModeState::Reconnecting {
+                attempt: self.reconnect_attempt.saturating_add(1),
+            };
+        } else if self.foreground_cancel_requested {
+            diagnostic.dtc_issue = Some("Diagnostic scan cancelled before it finished.".into());
+        }
+        self.snapshot.diagnostic = std::sync::Arc::new(diagnostic);
+        if result.is_ok() {
+            self.finish_foreground();
+        } else {
+            self.publish();
+        }
+        result
+    }
+
+    async fn run_diagnostic_pass(&mut self, diagnostic: &mut DiagnosticResult) -> Result<()> {
+        let (protocol, session_fuel, modules) = {
             let session = self
                 .session
                 .as_ref()
@@ -854,7 +891,6 @@ where
                 session
                     .spec()
                     .map(|spec| spec.identity.engine.fuel_type.clone()),
-                session.spec().cloned(),
                 modules,
             )
         };
@@ -884,24 +920,14 @@ where
             protocol,
             gates,
         );
-        let mut requests = Vec::new();
         let module_names = modules
             .iter()
             .map(|module| module.0.clone())
             .collect::<Vec<_>>();
+        let mut requests = expand_dtc_requests(&module_names);
         for request in plan {
             match request.phase {
-                DiagnosticPhase::Dtc if request.target == RequestTarget::Broadcast => {
-                    // The DTC expansion contains the broadcast trio once and
-                    // then concrete module-major triples.
-                    requests.extend(expand_dtc_requests(&module_names));
-                }
-                DiagnosticPhase::Dtc => {}
-                DiagnosticPhase::FreezeFrames => {
-                    // The detailed frame count is known only after decoding
-                    // DTCs. The runner currently has no decoded DTC payload
-                    // sink, so an empty-code scan correctly skips this phase.
-                }
+                DiagnosticPhase::Dtc | DiagnosticPhase::FreezeFrames => {}
                 DiagnosticPhase::ModuleRefresh
                     if request.target == RequestTarget::DiscoveredModules =>
                 {
@@ -924,17 +950,17 @@ where
 
         let total = requests.len() as u32;
         let mut profile_dtc_ran = false;
-        let mut diagnostic = DiagnosticResult::default();
-        self.snapshot.diagnostic = std::sync::Arc::new(diagnostic.clone());
         for (step, request) in requests.into_iter().enumerate() {
             self.process_control_boundary().await?;
-            if self.foreground_cancel_requested {
-                self.finish_foreground();
+            if self.diagnostic_stopped() {
                 return Ok(());
             }
             if !profile_dtc_ran && request.phase != DiagnosticPhase::Dtc {
-                self.run_profile_dtc(&mut diagnostic).await?;
-                self.run_freeze_frames(&mut diagnostic).await?;
+                self.run_profile_dtc(diagnostic).await?;
+                self.run_freeze_frames(diagnostic).await?;
+                if self.diagnostic_stopped() {
+                    return Ok(());
+                }
                 profile_dtc_ran = true;
             }
             self.snapshot.mode = ModeState::Diagnostic {
@@ -951,36 +977,18 @@ where
                     .ok_or_else(|| anyhow!("diagnostic session was released"))?;
                 execute_session_request(session, &self.snapshot.mode, request, &modules).await
             };
-            match result {
-                Ok(result) => {
-                    diagnostic.record_standard_dtc_payload(
-                        request,
-                        &result,
-                        &modules,
-                        spec.as_ref(),
-                    );
-                    self.record_diagnostic_outcome(request, &result, &modules);
-                }
-                Err(error) => {
-                    self.session = None;
-                    self.snapshot.mode = ModeState::Reconnecting {
-                        attempt: self.reconnect_attempt.saturating_add(1),
-                    };
-                    self.publish();
-                    return Err(error);
-                }
-            }
+            let result = result?;
+            self.record_diagnostic_outcome(request, &result, &modules);
+            diagnostic.record_standard_result(request, result, &modules);
         }
         if !profile_dtc_ran {
-            self.run_profile_dtc(&mut diagnostic).await?;
-            self.run_freeze_frames(&mut diagnostic).await?;
+            self.run_profile_dtc(diagnostic).await?;
+            self.run_freeze_frames(diagnostic).await?;
         }
         if let Some(persistence) = self.persistence.as_mut() {
             let _ = persistence.flush().await;
         }
-        diagnostic.completed = true;
-        self.snapshot.diagnostic = std::sync::Arc::new(diagnostic);
-        self.finish_foreground();
+        diagnostic.completed = !self.diagnostic_stopped();
         Ok(())
     }
 
@@ -998,40 +1006,66 @@ where
             execute_profile_dtc_results(session, &context, &selected).await
         };
         for result in profile_results {
-            match result {
-                Ok(result) => {
-                    // Profile DTC services share phase one but own their
-                    // routing inside ProfileRuntime.
-                    diagnostic.record_profile_dtcs(selected.profile_id().as_str(), result.dtcs);
-                    diagnostic.profile_evidence.extend(result.evidence);
-                    self.record_diagnostic_outcome(
-                        profile_dtc_outcome_request(),
-                        &result.result,
-                        &[],
+            let result = result?;
+            // Profile DTC services share phase one but own their
+            // routing inside ProfileRuntime.
+            diagnostic.record_profile_dtcs(selected.profile_id().as_str(), result.dtcs);
+            if let Some(evidence) = result.evidence.first() {
+                if let StepResult::StepError { kind, detail } = &result.result {
+                    diagnostic.note_dtc_failure(
+                        evidence.service_id,
+                        &evidence.module,
+                        *kind,
+                        detail,
                     );
                 }
-                Err(error) => {
-                    self.session = None;
-                    self.snapshot.mode = ModeState::Reconnecting {
-                        attempt: self.reconnect_attempt.saturating_add(1),
-                    };
-                    self.publish();
-                    return Err(error);
-                }
+                let key = CapabilityKey::new(
+                    CapabilityKind::Service,
+                    format!("{:02X}", evidence.service_id),
+                    evidence.module.clone(),
+                );
+                self.record_service_outcome(key, &result.result);
+            } else if let StepResult::StepError { detail, .. } = &result.result {
+                diagnostic
+                    .dtc_issue
+                    .get_or_insert_with(|| format!("Vehicle profile request failed. {detail}"));
             }
+            diagnostic.profile_evidence.extend(result.evidence);
         }
         Ok(())
     }
 
     async fn run_freeze_frames(&mut self, diagnostic: &mut DiagnosticResult) -> Result<()> {
-        let spec = self
+        if self.diagnostic_stopped() || diagnostic.standard_dtcs.is_empty() {
+            return Ok(());
+        }
+        let session = self
             .session
-            .as_ref()
-            .and_then(|session| session.spec().cloned());
-        for work in diagnostic.freeze_frame_work(spec.as_ref()) {
+            .as_mut()
+            .ok_or_else(|| anyhow!("diagnostic session was released"))?;
+        let cause = match session.freeze_frame_dtc(0).await {
+            Ok(Some(dtc)) => dtc,
+            Ok(None) | Err(Obd2Error::NoData) => return Ok(()),
+            Err(error) if error.is_connection_loss() => return Err(error.into()),
+            Err(error) => {
+                tracing::warn!("vehicle did not identify the freeze-frame fault: {error}");
+                return Ok(());
+            }
+        };
+        // A broadcast frame cannot identify an addressed module. Never attach
+        // it to pending/permanent faults or other ECUs with the same code.
+        let work = diagnostic
+            .freeze_frame_work(session.spec())
+            .into_iter()
+            .find(|work| {
+                work.dtc.code == cause.code
+                    && work.dtc.status == super::snapshot::DiagnosticDtcStatus::Stored
+                    && work.dtc.module.is_none()
+            });
+        if let Some(work) = work {
             for pid in &work.pids {
                 self.process_control_boundary().await?;
-                if self.foreground_cancel_requested {
+                if self.diagnostic_stopped() {
                     return Ok(());
                 }
                 let reading = {
@@ -1192,6 +1226,10 @@ where
             format!("{:02X}", request.service),
             module,
         );
+        self.record_service_outcome(key, result);
+    }
+
+    fn record_service_outcome(&mut self, key: CapabilityKey, result: &StepResult) {
         let prior_no_data = self.diagnostic_no_data.contains(&key);
         let outcome = capability_outcome(result, prior_no_data);
         match result {
@@ -1208,7 +1246,7 @@ where
         self.capabilities.insert(key.clone(), outcome);
         if let Some(persistence) = self.persistence.as_mut() {
             let error_code = match result {
-                StepResult::Data(_) => None,
+                StepResult::Data(_) | StepResult::Faults(_) => None,
                 StepResult::StepError {
                     kind: StepErrorKind::NoData,
                     ..

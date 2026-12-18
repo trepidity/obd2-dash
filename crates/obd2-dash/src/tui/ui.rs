@@ -1130,12 +1130,24 @@ pub(crate) fn render_full_dtcs(
 
     let mut lines: Vec<Line> = Vec::new();
 
-    if dtcs.is_empty() {
+    let entries = &state.domain.diagnostic_scan;
+    if entries.is_empty() && dtcs.is_empty() {
+        lines.push(Line::from(Span::styled(
+            " Waiting for vehicle fault scan",
+            Style::default().fg(Color::DarkGray),
+        )));
+    } else if !entries.is_empty() && !crate::domain::dtc_scan_complete(entries) {
+        lines.push(Line::from(Span::styled(
+            " Incomplete scan. Check scan details. Codes may be from an earlier read.",
+            Style::default().fg(Color::Yellow),
+        )));
+    } else if dtcs.is_empty() {
         lines.push(Line::from(Span::styled(
             " No diagnostic codes",
             Style::default().fg(Color::Green),
         )));
-    } else {
+    }
+    {
         for (i, dtc) in dtcs.iter().enumerate() {
             let color = dtc_color(dtc);
             let severity_tag = dtc

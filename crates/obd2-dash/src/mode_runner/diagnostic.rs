@@ -8,7 +8,7 @@ use super::snapshot::{
 use async_trait::async_trait;
 use obd2_core::adapter::Adapter;
 use obd2_core::error::Obd2Error;
-use obd2_core::protocol::dtc::{Dtc, DtcStatus, Severity};
+use obd2_core::protocol::dtc::{DtcStatus, Severity, StandardDtc};
 use obd2_core::protocol::pid::Pid;
 use obd2_core::protocol::service::Target;
 use obd2_core::session::Session;
@@ -86,18 +86,6 @@ pub struct DiagnosticRequest {
     pub expansion: RequestExpansion,
 }
 
-/// Capability-record marker for a selected-profile DTC result.  Keeping the
-/// service identity here prevents callers from reconstructing a Mode-03
-/// request outside the diagnostic gate module.
-pub fn profile_dtc_outcome_request() -> DiagnosticRequest {
-    DiagnosticRequest {
-        phase: DiagnosticPhase::Dtc,
-        service: 0x03,
-        target: RequestTarget::Broadcast,
-        expansion: RequestExpansion::Static,
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestTarget {
     Broadcast,
@@ -129,6 +117,7 @@ pub struct DiagnosticExecution {
 /// only transport loss aborts, via the outer `Err`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StepResult {
+    Faults(Vec<StandardDtc>),
     Data(Vec<u8>),
     StepError { kind: StepErrorKind, detail: String },
 }
@@ -299,15 +288,6 @@ impl From<DtcStatus> for DiagnosticDtcStatus {
     }
 }
 
-fn dtc_status_for_service(service: u8) -> Option<DtcStatus> {
-    match service {
-        0x03 => Some(DtcStatus::Stored),
-        0x07 => Some(DtcStatus::Pending),
-        0x0A => Some(DtcStatus::Permanent),
-        _ => None,
-    }
-}
-
 fn severity_label(severity: Severity) -> &'static str {
     match severity {
         Severity::Info => "info",
@@ -325,52 +305,43 @@ fn module_for_request(request: DiagnosticRequest, modules: &[ModuleId]) -> Optio
     }
 }
 
-/// Decode one Mode-03/07/0A payload into snapshot-safe DTC records.  The
-/// session response is deliberately decoded here while its service, target,
-/// and matched spec are still available; carrying only raw bytes to the GUI
-/// previously made every successful DTC response disappear.
+/// Convert previously normalized pairs, e.g. a recorded payload, through core.
 pub fn decode_standard_dtc_payload(
     request: DiagnosticRequest,
     payload: &[u8],
     modules: &[ModuleId],
     spec: Option<&VehicleSpec>,
 ) -> Vec<DiagnosticDtc> {
-    let Some(status) = dtc_status_for_service(request.service) else {
+    let Ok(status) = DtcStatus::for_service(request.service) else {
         return Vec::new();
     };
     let module = module_for_request(request, modules);
-    let mut decoded = Vec::new();
-    let mut raw_records = Vec::new();
-    for pair in payload.chunks_exact(2) {
-        if pair == [0, 0] {
-            continue;
-        }
-        let mut dtc = Dtc::from_bytes(pair[0], pair[1]);
-        dtc.status = status;
-        dtc.source_module = module.clone();
-        raw_records.push([pair[0], pair[1]]);
-        decoded.push(dtc);
+    let Ok(mut records) =
+        obd2_core::protocol::dtc::decode_standard_dtcs(payload, status, module.as_deref())
+    else {
+        return Vec::new();
+    };
+    for record in &mut records {
+        obd2_core::session::diagnostics::enrich_dtcs(std::slice::from_mut(&mut record.dtc), spec);
     }
-    obd2_core::session::diagnostics::enrich_dtcs(&mut decoded, spec);
+    records.into_iter().map(standard_snapshot).collect()
+}
 
-    decoded
-        .into_iter()
-        .zip(raw_records)
-        .map(|(dtc, raw)| DiagnosticDtc {
-            key: DiagnosticDtcKey {
-                code: dtc.code,
-                status: dtc.status.into(),
-                module: dtc.source_module,
-            },
-            origin: DiagnosticDtcOrigin::Standard,
-            description: dtc.description,
-            notes: dtc.notes,
-            severity: dtc.severity.map(severity_label).map(str::to_owned),
-            status_raw: None,
-            status_flags: Vec::new(),
-            raw: raw.to_vec(),
-        })
-        .collect()
+fn standard_snapshot(StandardDtc { dtc, raw }: StandardDtc) -> DiagnosticDtc {
+    DiagnosticDtc {
+        key: DiagnosticDtcKey {
+            code: dtc.code,
+            status: dtc.status.into(),
+            module: dtc.source_module,
+        },
+        origin: DiagnosticDtcOrigin::Standard,
+        description: dtc.description,
+        notes: dtc.notes,
+        severity: dtc.severity.map(severity_label).map(str::to_owned),
+        status_raw: None,
+        status_flags: Vec::new(),
+        raw: raw.to_vec(),
+    }
 }
 
 fn profile_dtc_to_snapshot(profile_id: &str, dtc: crate::profiles::DecodedDtc) -> DiagnosticDtc {
@@ -394,18 +365,42 @@ fn profile_dtc_to_snapshot(profile_id: &str, dtc: crate::profiles::DecodedDtc) -
 
 impl DiagnosticResult {
     /// Retain standard DTCs from this request, if it completed with payload.
-    pub fn record_standard_dtc_payload(
+    pub fn record_standard_result(
         &mut self,
         request: DiagnosticRequest,
-        result: &StepResult,
+        result: StepResult,
         modules: &[ModuleId],
-        spec: Option<&VehicleSpec>,
     ) {
-        let StepResult::Data(payload) = result else {
+        if request.phase != DiagnosticPhase::Dtc {
             return;
-        };
-        self.standard_dtcs
-            .extend(decode_standard_dtc_payload(request, payload, modules, spec));
+        }
+        match result {
+            StepResult::Faults(records) => self
+                .standard_dtcs
+                .extend(records.into_iter().map(standard_snapshot)),
+            StepResult::StepError { kind, detail } => {
+                let module =
+                    module_for_request(request, modules).unwrap_or_else(|| "broadcast".into());
+                self.note_dtc_failure(request.service, &module, kind, &detail);
+            }
+            StepResult::Data(_) => {}
+        }
+    }
+
+    pub fn note_dtc_failure(
+        &mut self,
+        service: u8,
+        module: &str,
+        kind: StepErrorKind,
+        detail: &str,
+    ) {
+        // An ECU explicitly declining an optional service is a known capability.
+        if kind == StepErrorKind::Unsupported && service != 0x03 {
+            return;
+        }
+        self.dtc_issue.get_or_insert_with(|| {
+            format!("Vehicle request {service:02X} ({module}) failed. {detail}")
+        });
     }
 
     /// Retain the `ProfileRuntime` decode result; profile routing and decoder
@@ -486,7 +481,9 @@ fn snapshot_error_from_step(result: StepResult) -> DiagnosticResultError {
             },
             detail,
         },
-        StepResult::Data(_) => unreachable!("freeze-frame error conversion requires step error"),
+        StepResult::Data(_) | StepResult::Faults(_) => {
+            unreachable!("freeze-frame error conversion requires step error")
+        }
     }
 }
 
@@ -525,7 +522,9 @@ pub async fn execute_freeze_frame_pid<A: Adapter>(
                 raw: Vec::new(),
                 error: Some(snapshot_error_from_step(as_step_error)),
             }),
-            StepResult::Data(_) => unreachable!("error mapping cannot produce data"),
+            StepResult::Data(_) | StepResult::Faults(_) => {
+                unreachable!("error mapping cannot produce data")
+            }
         },
     }
 }
@@ -535,7 +534,7 @@ pub async fn execute_freeze_frame_pid<A: Adapter>(
 /// no-data confirmation is prunable as Unsupported.
 pub fn capability_outcome(step: &StepResult, prior_no_data: bool) -> CapabilityOutcome {
     match step {
-        StepResult::Data(_) => CapabilityOutcome::Supported,
+        StepResult::Data(_) | StepResult::Faults(_) => CapabilityOutcome::Supported,
         StepResult::StepError {
             kind: StepErrorKind::NoData,
             ..
@@ -591,7 +590,10 @@ pub async fn execute_session_request<A: Adapter>(
                     detail: "DTC request denied outside Diagnostic mode".into(),
                 });
             }
-            session.raw_request(request.service, &[], target).await
+            return match session.read_standard_dtcs(request.service, target).await {
+                Ok(records) => Ok(StepResult::Faults(records)),
+                Err(err) => map_obd2_result(Err(err)),
+            };
         }
         // Freeze-frame correlation is expanded by the runner after the DTC
         // phase.  A request here uses the stable headline PID as a bounded
@@ -606,7 +608,13 @@ pub async fn execute_session_request<A: Adapter>(
         // response decoding; it intentionally broadcasts those requests.
         DiagnosticPhase::Mode05O2 => {
             let _ = target;
-            session.read_all_o2_monitoring().await.map(|_| Vec::new())
+            session.read_all_o2_monitoring().await.and_then(|results| {
+                if results.is_empty() {
+                    Err(Obd2Error::NoData)
+                } else {
+                    Ok(Vec::new())
+                }
+            })
         }
         // Module refresh asks Mode 01 PID 00 through each resolved target;
         // callers expand DiscoveredModules before reaching this boundary.
@@ -743,7 +751,7 @@ where
             });
         }
         match transport.request(*request).await {
-            Ok(StepResult::Data(_)) => completed += 1,
+            Ok(StepResult::Data(_) | StepResult::Faults(_)) => completed += 1,
             Ok(StepResult::StepError { .. }) => {
                 completed += 1;
                 step_errors += 1;

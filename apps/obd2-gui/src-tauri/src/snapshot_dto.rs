@@ -217,6 +217,7 @@ pub struct DiagnosticSnapshot {
     /// Whether the current DTC collection comes from a completed operator
     /// diagnostic pass rather than the empty initial runner state.
     pub dtc_scan_complete: bool,
+    pub dtc_scan_issue: Option<String>,
     pub dtcs: Vec<DtcSnapshot>,
     pub modules: Vec<ModuleScan>,
     pub source_confidence: Vec<SignalEvidence>,
@@ -283,12 +284,16 @@ impl From<&RunnerSnapshot> for DiagnosticSnapshot {
             statuses: vec![
                 StatusValue {
                     label: "DTCs".to_string(),
-                    value: if snapshot.diagnostic.completed {
+                    value: if snapshot.diagnostic.dtc_issue.is_some() {
+                        "Incomplete".into()
+                    } else if snapshot.diagnostic.completed {
                         dtcs.len().to_string()
                     } else {
                         "--".to_string()
                     },
-                    state: if !snapshot.diagnostic.completed {
+                    state: if snapshot.diagnostic.dtc_issue.is_some() {
+                        "warn"
+                    } else if !snapshot.diagnostic.completed {
                         "muted"
                     } else if dtcs.is_empty() {
                         "ok"
@@ -309,7 +314,9 @@ impl From<&RunnerSnapshot> for DiagnosticSnapshot {
                 },
             ],
             alerts,
-            dtc_scan_complete: snapshot.diagnostic.completed,
+            dtc_scan_complete: snapshot.diagnostic.completed
+                && snapshot.diagnostic.dtc_issue.is_none(),
+            dtc_scan_issue: snapshot.diagnostic.dtc_issue.clone(),
             dtcs,
             modules: Vec::new(),
             source_confidence: Vec::new(),

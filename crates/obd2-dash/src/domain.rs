@@ -98,6 +98,21 @@ pub enum DiagnosticScanResult {
     Error(String),
 }
 
+/// Silence or a failed request cannot establish that the vehicle has no faults.
+pub fn dtc_scan_complete(entries: &[DiagnosticScanEntry]) -> bool {
+    let mut stored_reply = false;
+    for entry in entries {
+        match entry.result {
+            DiagnosticScanResult::Empty | DiagnosticScanResult::Codes(_) => {
+                stored_reply |= entry.service == DtcService::Stored;
+            }
+            DiagnosticScanResult::Unsupported(_) if entry.service != DtcService::Stored => {}
+            _ => return false,
+        }
+    }
+    stored_reply
+}
+
 /// Discovery information surfaced from obd2-core Session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveryState {

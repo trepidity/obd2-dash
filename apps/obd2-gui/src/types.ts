@@ -202,6 +202,7 @@ export interface DiagnosticSnapshot {
   statuses: StatusValue[];
   alerts: string[];
   dtc_scan_complete?: boolean;
+  dtc_scan_issue?: string | null;
   dtcs: DtcSnapshot[];
   modules: ModuleScan[];
   source_confidence: SignalEvidence[];

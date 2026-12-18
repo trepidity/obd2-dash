@@ -1006,6 +1006,12 @@ function CategoryRail({
   );
 }
 
+function dtcSummary(snapshot: DiagnosticSnapshot): string {
+  if (snapshot.dtc_scan_issue) return "DTC scan incomplete";
+  if (snapshot.dtc_scan_complete === false) return "DTC scan pending";
+  return `${snapshot.dtcs.length} DTC`;
+}
+
 function capabilitySectionSummary(
   section: CapabilitySection,
   sectionSignals: CapabilitySignalSnapshot[],
@@ -1014,7 +1020,7 @@ function capabilitySectionSummary(
 ): string {
   if (section.category === "Diagnostics") {
     const alertLabel = snapshot.alerts.length === 1 ? "alert" : "alerts";
-    return `${snapshot.dtcs.length} DTC / ${snapshot.alerts.length} ${alertLabel}`;
+    return `${dtcSummary(snapshot)} / ${snapshot.alerts.length} ${alertLabel}`;
   }
   if (section.category === "ActiveTests") {
     const tests = capabilitySnapshot(snapshot).active_tests_v2 ?? [];
@@ -1278,11 +1284,11 @@ function DiagnosticsView({
   return (
     <div className="grid gap-3 xl:grid-cols-[360px_minmax(0,1fr)_360px]">
       <div className="flex flex-col gap-3">
-        <DtcPanel dtcs={snapshot.dtcs} scanned={snapshot.dtc_scan_complete ?? true} />
+        <DtcPanel dtcs={snapshot.dtcs} scanned={snapshot.dtc_scan_complete ?? true} issue={snapshot.dtc_scan_issue} />
         <Panel title="Diagnostic status" icon={<ShieldAlert size={14} />}>
           <div className="space-y-3 text-sm">
             <SettingRow label="MIL" value={snapshot.statuses.find((item) => item.label === "MIL")?.value ?? "--"} />
-            <SettingRow label="DTC count" value={(snapshot.dtc_scan_complete ?? true) ? snapshot.dtcs.length.toString() : "not scanned"} />
+            <SettingRow label="DTC count" value={snapshot.dtc_scan_issue ? "Incomplete" : (snapshot.dtc_scan_complete ?? true) ? snapshot.dtcs.length.toString() : "not scanned"} />
             <SettingRow label="Modules" value={snapshot.modules.length.toString()} />
           </div>
           <div className="mt-4 flex flex-wrap gap-2 border-t border-zinc-800 pt-3">
@@ -1618,7 +1624,7 @@ function CapabilityOverviewView({ snapshot, unitMode }: { snapshot: DiagnosticSn
     <div className="grid gap-3 xl:grid-cols-[minmax(0,1fr)_360px]">
       <TelemetryBoard snapshot={snapshot} unitMode={unitMode} />
       <div className="flex flex-col gap-3">
-        <DtcPanel dtcs={snapshot.dtcs} scanned={snapshot.dtc_scan_complete ?? true} />
+        <DtcPanel dtcs={snapshot.dtcs} scanned={snapshot.dtc_scan_complete ?? true} issue={snapshot.dtc_scan_issue} />
         <AlertsPanel alerts={snapshot.alerts} />
       </div>
     </div>
@@ -1643,27 +1649,34 @@ function AlertsPanel({ alerts }: { alerts: string[] }) {
   );
 }
 
-function DtcPanel({ dtcs, scanned }: { dtcs: DtcSnapshot[]; scanned: boolean }) {
+function DtcPanel({ dtcs, scanned, issue }: { dtcs: DtcSnapshot[]; scanned: boolean; issue?: string | null }) {
   const pendingCount = dtcs.filter((dtc) => dtc.status.includes("pending")).length;
   const currentCount = dtcs.filter((dtc) => dtc.status.includes("current")).length;
   const storedCount = Math.max(0, dtcs.length - pendingCount);
 
   return (
     <Panel title="DTCs" icon={<FileText size={14} />}>
-      {!scanned ? (
+      {issue && (
+        <div role="status" className="mb-3 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-3 text-sm text-amber-100">
+          Incomplete DTC scan. {issue} Run diagnostics again to refresh the results.
+        </div>
+      )}
+      {!scanned && !issue && (
         <div className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-3 text-sm text-amber-100">
           DTC scan has not run. Open Diagnostics and select Run diagnostic.
         </div>
-      ) : dtcs.length === 0 ? (
+      )}
+      {scanned && !issue && dtcs.length === 0 && (
         <div className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3 py-3 text-sm text-emerald-200">
           No diagnostic codes
         </div>
-      ) : (
+      )}
+      {dtcs.length > 0 && (
         <div className="max-h-48 space-y-2 overflow-y-auto pr-1">
-          {dtcs.map((dtc) => (
+          {dtcs.map((dtc, index) => (
             <div
               className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-sm"
-              key={`${dtc.module}-${dtc.code}-${dtc.status}`}
+              key={`${dtc.module}-${dtc.code}-${dtc.status}-${index}`}
             >
               <div className="flex items-center justify-between gap-3">
                 <span className="font-semibold text-amber-100">{dtc.code}</span>
@@ -1676,11 +1689,11 @@ function DtcPanel({ dtcs, scanned }: { dtcs: DtcSnapshot[]; scanned: boolean }) 
           ))}
         </div>
       )}
-      <div className="mt-3 grid grid-cols-1 gap-2 text-xs text-zinc-400 sm:grid-cols-3">
+      {scanned && <div className="mt-3 grid grid-cols-1 gap-2 text-xs text-zinc-400 sm:grid-cols-3">
         <div className="rounded-md border border-zinc-800 px-3 py-2">Stored {storedCount}</div>
         <div className="rounded-md border border-zinc-800 px-3 py-2">Pending {pendingCount}</div>
         <div className="rounded-md border border-zinc-800 px-3 py-2">Current {currentCount}</div>
-      </div>
+      </div>}
     </Panel>
   );
 }
@@ -2002,7 +2015,7 @@ function App() {
 
   const tabs = useMemo<CategoryTab[]>(() => {
     const alertLabel = snapshot.alerts.length === 1 ? "alert" : "alerts";
-    const dtcAlertSummary = `${snapshot.dtcs.length} DTC / ${snapshot.alerts.length} ${alertLabel}`;
+    const dtcAlertSummary = `${dtcSummary(snapshot)} / ${snapshot.alerts.length} ${alertLabel}`;
 
     const signals = capabilitySignals(snapshot);
     const nextTabs: CategoryTab[] = [

@@ -1,11 +1,12 @@
-use std::fmt;
+pub use obd2_core::protocol::gm::{
+    decode_class2_dtcs, hex_bytes, GmClass2DecodeError, GmClass2DtcRecord, GmClass2Status,
+    POSITIVE_REPORT_DTCS_BY_STATUS,
+};
 
 use obd2_core::adapter::{PhysicalTarget, RoutedRequest};
-use obd2_core::protocol::dtc::{Dtc, DtcStatus};
 use obd2_core::vehicle::PhysicalAddress;
 
 pub const SERVICE_REPORT_DTCS_BY_STATUS: u8 = 0x19;
-pub const POSITIVE_REPORT_DTCS_BY_STATUS: u8 = 0x59;
 pub const STATUS_MASK_ALL: u8 = 0xFF;
 pub const STATUS_MASK_TECH2_ACTIVE: u8 = 0x92;
 pub const DTC_GROUP_ALL: [u8; 2] = [0xFF, 0x00];
@@ -152,163 +153,6 @@ fn class2_dtc_active_request_inner(node: u8) -> RoutedRequest {
         SERVICE_REPORT_DTCS_BY_STATUS,
         CLASS2_DTC_ACTIVE_REQUEST.to_vec(),
     )
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GmClass2Status {
-    pub raw: u8,
-    pub warning_indicator_requested: bool,
-    pub pending: bool,
-    pub old: bool,
-    pub history: bool,
-    pub current: bool,
-    pub immature: bool,
-    pub reserved: u8,
-}
-
-impl GmClass2Status {
-    pub fn from_byte(raw: u8) -> Self {
-        Self {
-            raw,
-            warning_indicator_requested: (raw & 0x80) != 0,
-            pending: (raw & 0x40) != 0,
-            old: (raw & 0x20) != 0,
-            history: (raw & 0x10) != 0,
-            current: (raw & 0x02) != 0,
-            immature: (raw & 0x01) != 0,
-            reserved: raw & 0x0C,
-        }
-    }
-
-    pub fn labels(self) -> Vec<&'static str> {
-        let mut labels = Vec::with_capacity(7);
-        if self.warning_indicator_requested {
-            labels.push("mil");
-        }
-        if self.pending {
-            labels.push("pending");
-        }
-        if self.old {
-            labels.push("old");
-        }
-        if self.history {
-            labels.push("history");
-        }
-        if self.current {
-            labels.push("current");
-        }
-        if self.immature {
-            labels.push("immature");
-        }
-        if self.reserved != 0 {
-            labels.push("reserved");
-        }
-        labels
-    }
-
-    pub fn display_flags(self) -> String {
-        let labels = self.labels();
-        if labels.is_empty() {
-            "none".to_string()
-        } else {
-            labels.join("|")
-        }
-    }
-
-    pub fn generic_status(self) -> DtcStatus {
-        // This is only a coarse UI bucket. The original GM status byte must be
-        // retained separately; it is not the UDS status-byte layout.
-        if self.pending {
-            DtcStatus::Pending
-        } else {
-            DtcStatus::Stored
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GmClass2DtcRecord {
-    pub dtc: Dtc,
-    pub status: GmClass2Status,
-}
-
-impl GmClass2DtcRecord {
-    pub fn into_dtc(mut self, module: Option<&str>) -> Dtc {
-        self.dtc.status = self.status.generic_status();
-        if let Some(module) = module {
-            self.dtc.source_module = Some(module.to_string());
-        }
-        self.dtc.notes = Some(format!(
-            "GM Class 2 status 0x{:02X}: {}",
-            self.status.raw,
-            self.status.display_flags()
-        ));
-        self.dtc
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum GmClass2DecodeError {
-    UnexpectedPayloadLength { len: usize, payload: Vec<u8> },
-}
-
-impl fmt::Display for GmClass2DecodeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UnexpectedPayloadLength { len, payload } => {
-                write!(
-                    f,
-                    "unsupported GM Class 2 DTC payload length {len}: {}",
-                    hex_bytes(payload)
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for GmClass2DecodeError {}
-
-pub fn decode_class2_dtcs(payload: &[u8]) -> Result<Vec<GmClass2DtcRecord>, GmClass2DecodeError> {
-    let payload = positive_payload(payload);
-    if payload.is_empty() || payload.iter().all(|byte| *byte == 0) {
-        return Ok(Vec::new());
-    }
-
-    if !payload.len().is_multiple_of(3) {
-        return Err(GmClass2DecodeError::UnexpectedPayloadLength {
-            len: payload.len(),
-            payload: payload.to_vec(),
-        });
-    }
-
-    let mut records = Vec::with_capacity(payload.len() / 3);
-    for chunk in payload.chunks_exact(3) {
-        if chunk == [0x00, 0x00, 0x00] {
-            continue;
-        }
-        records.push(GmClass2DtcRecord {
-            dtc: Dtc::from_bytes(chunk[0], chunk[1]),
-            status: GmClass2Status::from_byte(chunk[2]),
-        });
-    }
-    Ok(records)
-}
-
-fn positive_payload(payload: &[u8]) -> &[u8] {
-    if payload.first().copied() == Some(POSITIVE_REPORT_DTCS_BY_STATUS) {
-        &payload[1..]
-    } else {
-        payload
-    }
-}
-
-pub fn hex_bytes(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        use std::fmt::Write;
-        write!(&mut out, "{byte:02X}").expect("write to string");
-    }
-    out
 }
 
 #[cfg(test)]

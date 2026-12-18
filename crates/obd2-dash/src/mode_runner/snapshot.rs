@@ -83,6 +83,8 @@ pub struct DiagnosticResult {
     /// True only after an operator-initiated diagnostic pass reached its
     /// normal completion. An empty pre-scan result is not a clean scan.
     pub completed: bool,
+    /// First request that prevents an authoritative empty result.
+    pub dtc_issue: Option<String>,
     pub standard_dtcs: Vec<DiagnosticDtc>,
     pub profile_dtcs: Vec<DiagnosticDtc>,
     pub freeze_frames: Vec<DiagnosticFreezeFrame>,

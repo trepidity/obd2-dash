@@ -2,8 +2,8 @@ use obd2_core::protocol::codec::BusFamily;
 use obd2_core::vehicle::Protocol;
 
 use crate::gm_class2::{
-    decode_class2_dtcs, CLASS2_DTC_ACTIVE_REQUEST, CLASS2_DTC_ALL_REQUEST,
-    POSITIVE_REPORT_DTCS_BY_STATUS, SERVICE_REPORT_DTCS_BY_STATUS,
+    decode_class2_dtcs, GmClass2DecodeError, CLASS2_DTC_ACTIVE_REQUEST, CLASS2_DTC_ALL_REQUEST,
+    SERVICE_REPORT_DTCS_BY_STATUS,
 };
 use crate::gm_enhanced::{
     self, is_lly_spec_identity, lly_profile_matches, GmDidDefinition, GmEnhancedDecodeError,
@@ -1091,15 +1091,17 @@ pub fn decode_lly_signal(
     let did = u16::from_be_bytes([signal.request_data[0], signal.request_data[1]]);
     let definition = lly_backing(did)
         .ok_or_else(|| ProfileDecodeError::Other(format!("unknown LLY DID 0x{did:04X}")))?;
-    let decoded =
-        gm_enhanced::decode_did_value(definition, payload).map_err(map_gm_decode_error)?;
+    let decoded = definition
+        .decode
+        .decode(did, definition.selector, payload)
+        .map_err(map_gm_decode_error)?;
 
     Ok(DecodedSignal {
         key: signal.key,
         value: decoded.value,
         unit: decoded.unit,
         raw: payload.to_vec(),
-        selected_raw: selected_raw_bytes(decoded.selected_raw, definition),
+        selected_raw: decoded.selected.to_vec(),
         module: signal.route.module.to_core_module_id(),
         confidence: signal.confidence,
     })
@@ -1112,22 +1114,15 @@ pub fn decode_lly_dtc_response(
     if service.decoder_id != "gm.class2.dtc" {
         return Err(ProfileDecodeError::UnknownDecoder(service.decoder_id));
     }
-    if payload.len() >= 3 && payload[0] == 0x7F && payload[1] == SERVICE_REPORT_DTCS_BY_STATUS {
-        return Err(ProfileDecodeError::NegativeResponse {
-            service: payload[1],
-            nrc: payload[2],
-        });
-    }
-
-    let records =
-        decode_class2_dtcs(payload).map_err(|err| ProfileDecodeError::Decode(err.to_string()))?;
-    let raw_triplets = nonzero_class2_dtc_triplets(payload);
+    let records = decode_class2_dtcs(payload).map_err(|err| match err {
+        GmClass2DecodeError::NegativeResponse { service, nrc } => {
+            ProfileDecodeError::NegativeResponse { service, nrc }
+        }
+        other => ProfileDecodeError::Decode(other.to_string()),
+    })?;
     let mut decoded = Vec::with_capacity(records.len());
-    for (idx, record) in records.into_iter().enumerate() {
-        let raw = raw_triplets
-            .get(idx)
-            .map(|triplet| triplet.to_vec())
-            .unwrap_or_else(|| payload.to_vec());
+    for record in records {
+        let raw = record.raw.to_vec();
         let status_flags = record
             .status
             .labels()
@@ -1149,33 +1144,6 @@ pub fn decode_lly_dtc_response(
         });
     }
     Ok(decoded)
-}
-
-fn nonzero_class2_dtc_triplets(payload: &[u8]) -> Vec<[u8; 3]> {
-    let payload = if payload.first().copied() == Some(POSITIVE_REPORT_DTCS_BY_STATUS) {
-        &payload[1..]
-    } else {
-        payload
-    };
-    payload
-        .chunks_exact(3)
-        .filter_map(|chunk| {
-            let triplet = [chunk[0], chunk[1], chunk[2]];
-            (triplet != [0x00, 0x00, 0x00]).then_some(triplet)
-        })
-        .collect()
-}
-
-fn selected_raw_bytes(raw: u32, definition: &GmDidDefinition) -> Vec<u8> {
-    let width = definition
-        .rxd
-        .map(|rxd| usize::from(rxd.bit_width) / 8)
-        .unwrap_or(0);
-    match width {
-        1 => vec![raw as u8],
-        2 => (raw as u16).to_be_bytes().to_vec(),
-        _ => raw.to_be_bytes().to_vec(),
-    }
 }
 
 fn map_gm_decode_error(error: GmEnhancedDecodeError) -> ProfileDecodeError {
