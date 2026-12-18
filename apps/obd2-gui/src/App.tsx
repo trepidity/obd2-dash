@@ -287,6 +287,7 @@ function maf(valueGramsPerSec: number): string {
 }
 
 function signalDisplayValue(signal: CapabilitySignalSnapshot, units: UnitMode): string {
+  if (signal.text_value != null) return signal.text_value;
   if (signal.value == null) {
     if (signal.state === "unsupported") return "unsupported";
     if (signal.state === "error") return "ERR";
@@ -299,7 +300,10 @@ function signalDisplayValue(signal: CapabilitySignalSnapshot, units: UnitMode): 
   if (unit === "F") return temperature(signal.value, units);
   if (unit === "g/s") return maf(signal.value);
   if (unit === "%") return `${signal.value.toFixed(1)}%`;
-  if (unit === "V") return `${signal.value.toFixed(1)} V`;
+  if (unit === "V") {
+    const decimals = signal.key === "0114" || signal.key === "0115" ? 3 : 1;
+    return `${signal.value.toFixed(decimals)} V`;
+  }
   if (unit === "rpm") return `${signal.value.toFixed(0)} rpm`;
   if (unit === "mph") return `${signal.value.toFixed(1)} mph`;
   if (unit === "mm3") return `${formatSigned(signal.value, 1)} mm3`;

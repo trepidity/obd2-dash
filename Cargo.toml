@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.dependencies]
-obd2-core = { git = "https://github.com/HaulLogic/obd2-core", rev = "843c8ebd18bad1a6eb998aaa69d33b9abe611917" }
+obd2-core = { git = "https://github.com/HaulLogic/obd2-core", rev = "42da8ccae96d0ea159f99d7764fbd02d32bbe37f" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = { version = "0.4", features = ["serde"] }

@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 use obd2_core::adapter::Adapter;
 use obd2_core::error::{NegativeResponse, Obd2Error};
+use obd2_core::protocol::enhanced::Value;
 use obd2_core::protocol::pid::Pid;
 use obd2_core::session::Session;
 use obd2_db::models::{
@@ -392,7 +393,8 @@ where
         self.snapshot.vehicle_name = None;
         self.snapshot.vehicle_alerts = Default::default();
         self.snapshot.adapter_voltage = None;
-        self.snapshot.signals = std::sync::Arc::new(Default::default());
+        self.snapshot.signals = Default::default();
+        self.snapshot.structured_pids = Default::default();
         // Keep an interrupted scan visible throughout reconnect. Only reuse
         // vehicle data after the new session has confirmed the same VIN.
         if self.snapshot.diagnostic.completed {
@@ -667,7 +669,7 @@ where
                     }
                 }
                 self.snapshot.capability.persistence = CapabilityPersistence::Cached;
-                self.snapshot.capability.verification = CapabilityVerification::Ready;
+                self.update_verification_status();
             }
             Ok(CapabilityLoad::Miss | CapabilityLoad::ContextMismatch) => {
                 self.snapshot.mode = ModeState::Discovering {
@@ -1216,8 +1218,22 @@ where
             total,
         };
         self.publish();
+        // As at initial discovery, keep the whole advertised set. The
+        // foreground verifies configured gauges and the background verifier
+        // handles the remaining PIDs, one at a time, after the atomic swap.
         let mut staged = CapabilitySet::default();
+        for pid in &supported {
+            staged.insert(
+                standard_pid_descriptor(pid.0).key,
+                CapabilityOutcome::Unverified,
+            );
+        }
+        let mut verified = Vec::new();
         for (index, descriptor) in self.profile_descriptors.clone().into_iter().enumerate() {
+            self.process_control_boundary().await?;
+            if matches!(self.snapshot.mode, ModeState::ShuttingDown) {
+                return Ok(());
+            }
             if self.foreground_cancel_requested {
                 self.finish_foreground();
                 return Ok(());
@@ -1232,8 +1248,11 @@ where
             let outcome = if initial == CapabilityOutcome::Unverified {
                 match self.read_pid_probe(pid).await {
                     Ok(value) => {
-                        self.record_standard_signal(pid, &descriptor.key.request_id, value, true);
+                        verified.push((pid, descriptor.key.request_id.clone(), value));
                         CapabilityOutcome::Supported
+                    }
+                    Err(super::verifier::ProbeError::Transport) => {
+                        return Err(anyhow!("vehicle connection lost during PID {pid} rescan"));
                     }
                     Err(super::verifier::ProbeError::UnsupportedPid)
                     | Err(super::verifier::ProbeError::ExplicitUnsupported) => {
@@ -1244,9 +1263,6 @@ where
             } else {
                 initial
             };
-            if outcome != CapabilityOutcome::Supported {
-                self.invalidate_vehicle_alert(pid);
-            }
             staged.insert(descriptor.key, outcome);
             self.snapshot.mode = ModeState::Discovering {
                 origin: super::snapshot::DiscoveryOrigin::Rescan,
@@ -1270,8 +1286,15 @@ where
             self.snapshot.capability.persistence = CapabilityPersistence::Cached;
         }
         self.capabilities = staged;
+        self.snapshot.structured_pids = Default::default();
+        self.snapshot.vehicle_alerts = Default::default();
+        std::sync::Arc::make_mut(&mut self.snapshot.signals)
+            .retain(|key, _| parse_standard_pid(key).is_err());
+        for (pid, key, value) in verified {
+            self.record_standard_signal(pid, &key, value, true);
+        }
         self.rebuild_verifier_after_rescan();
-        self.snapshot.capability.verification = CapabilityVerification::Ready;
+        self.update_verification_status();
         self.finish_foreground();
         Ok(())
     }
@@ -1348,15 +1371,32 @@ where
 
     fn rebuild_verifier_after_rescan(&mut self) {
         self.verifier = Verifier::new();
-        for descriptor in &self.profile_descriptors {
-            if self.capabilities.outcome(&descriptor.key) == CapabilityOutcome::Unverified {
-                self.verifier.insert(
-                    descriptor.key.clone(),
-                    descriptor.tier,
-                    descriptor.view.clone(),
-                );
+        let mut descriptors = Vec::with_capacity(self.capabilities.len());
+        for (key, outcome) in self.capabilities.iter() {
+            if key.kind != CapabilityKind::Pid {
+                continue;
             }
+            let descriptor = descriptor_for_key(key.clone(), &self.profile_descriptors);
+            if outcome == CapabilityOutcome::Unverified {
+                self.verifier
+                    .insert(key.clone(), descriptor.tier, descriptor.view.clone());
+            }
+            descriptors.push(descriptor);
         }
+        self.scheduler = Scheduler::new(descriptors);
+    }
+
+    fn update_verification_status(&mut self) {
+        let remaining = self.verifier.remaining(&ViewId::Gauges);
+        self.snapshot.capability.verification = if remaining == 0 {
+            CapabilityVerification::Ready
+        } else if self.verifier.unresolved(&ViewId::Gauges) == 0 {
+            CapabilityVerification::Degraded {
+                unresolved: remaining,
+            }
+        } else {
+            CapabilityVerification::Verifying { remaining }
+        };
     }
 
     fn finish_foreground(&mut self) {
@@ -1448,6 +1488,12 @@ where
                 continue;
             }
             let pid = parse_standard_pid(&key.request_id)?;
+            // Static metadata is sampled once per connection or rescan.
+            if matches!(pid.0, 0x00 | 0x13 | 0x1C | 0x20 | 0x40 | 0x60)
+                && self.snapshot.structured_pids.contains_key(&pid.0)
+            {
+                continue;
+            }
             match self.read_pid_probe(pid).await {
                 Ok(value) => {
                     self.record_standard_signal(pid, &key.request_id, value, false);
@@ -1467,9 +1513,12 @@ where
                     self.invalidate_vehicle_alert(pid);
                     self.capabilities
                         .insert(key.clone(), CapabilityOutcome::Unverified);
-                    if !self.verifier.contains(&key) {
-                        self.verifier.insert(key.clone(), Tier::A, None);
+                    if self.snapshot.structured_pids.contains_key(&pid.0) {
+                        std::sync::Arc::make_mut(&mut self.snapshot.structured_pids).remove(&pid.0);
                     }
+                    // A prior successful verifier entry must become eligible again.
+                    self.verifier.insert(key.clone(), Tier::A, None);
+                    self.update_verification_status();
                     if let Some(persistence) = self.persistence.as_mut() {
                         persistence.observe(
                             key,
@@ -1491,11 +1540,8 @@ where
         };
         let pid = parse_standard_pid(&key.request_id)?;
         let result = self.read_pid_probe(pid).await;
-        let classification = self.verifier.classify(
-            &key,
-            result.as_ref().map(|_| ()).map_err(|error| *error),
-            Instant::now(),
-        );
+        let outcome = result.as_ref().map(|_| ()).map_err(|error| *error);
+        let classification = self.verifier.classify(&key, outcome, Instant::now());
         if let Some(classification) = classification {
             self.capabilities
                 .insert(key.clone(), classification.outcome);
@@ -1532,23 +1578,12 @@ where
                         }
                     }
                 }
-                let leftover = self.verifier.remaining(&ViewId::Gauges);
-                self.snapshot.capability.verification = if leftover == 0 {
-                    CapabilityVerification::Ready
-                } else {
-                    CapabilityVerification::Degraded {
-                        unresolved: leftover,
-                    }
-                };
-            } else {
-                self.snapshot.capability.verification = CapabilityVerification::Verifying {
-                    remaining: unresolved,
-                };
             }
+            self.update_verification_status();
             self.publish();
         }
-        match result {
-            Ok(_) => self.finish_poll_cycle(true),
+        match outcome {
+            Ok(()) => self.finish_poll_cycle(true),
             Err(super::verifier::ProbeError::Transport) => {
                 Err(anyhow!("PID verifier request failed: transport"))
             }
@@ -1559,7 +1594,9 @@ where
     pub async fn read_pid(&mut self, pid: Pid) -> Result<f64> {
         self.read_pid_probe(pid)
             .await
-            .map_err(|error| anyhow!("PID {:02X} failed: {error:?}", pid.0))
+            .map_err(|error| anyhow!("PID {:02X} failed: {error:?}", pid.0))?
+            .as_f64()
+            .map_err(Into::into)
     }
 
     fn invalidate_vehicle_alert(&mut self, pid: Pid) {
@@ -1568,7 +1605,24 @@ where
         }
     }
 
-    fn record_standard_signal(&mut self, pid: Pid, key: &str, value: f64, reverified: bool) {
+    fn record_standard_signal(&mut self, pid: Pid, key: &str, value: Value, reverified: bool) {
+        let Value::Scalar(value) = value else {
+            let previous = self
+                .snapshot
+                .structured_pids
+                .get(&pid.0)
+                .map(|v| v.as_ref());
+            let unchanged = match (previous, &value) {
+                (Some(Value::Bitfield(a)), Value::Bitfield(b)) => a.raw == b.raw,
+                (Some(Value::State(a)), Value::State(b)) => a == b,
+                _ => false,
+            };
+            if !unchanged {
+                std::sync::Arc::make_mut(&mut self.snapshot.structured_pids)
+                    .insert(pid.0, std::sync::Arc::new(value));
+            }
+            return;
+        };
         if self.snapshot.signals.get(key) != Some(&value) {
             std::sync::Arc::make_mut(&mut self.snapshot.signals).insert(key.to_owned(), value);
         } else if !reverified {
@@ -1592,7 +1646,7 @@ where
     async fn read_pid_probe(
         &mut self,
         pid: Pid,
-    ) -> std::result::Result<f64, super::verifier::ProbeError> {
+    ) -> std::result::Result<Value, super::verifier::ProbeError> {
         let session = self
             .session
             .as_mut()
@@ -1615,12 +1669,13 @@ where
                 _ => super::verifier::ProbeError::Decode,
             }
         })?;
-        let value = reading
-            .value
-            .as_f64()
-            .map_err(|_| super::verifier::ProbeError::Decode)?;
-        self.snapshot.sample_at = Some(Instant::now());
-        Ok(value)
+        match reading.value {
+            value @ (Value::Scalar(_) | Value::Bitfield(_) | Value::State(_)) => {
+                self.snapshot.sample_at = Some(reading.timestamp);
+                Ok(value)
+            }
+            _ => Err(super::verifier::ProbeError::Decode),
+        }
     }
 
     /// Poll display-owned Turbo signals at their normal cadence and at most

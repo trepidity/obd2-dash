@@ -2502,7 +2502,7 @@ dependencies = [
 [[package]]
 name = "obd2-core"
 version = "0.3.0-dev"
-source = "git+https://github.com/HaulLogic/obd2-core?rev=843c8ebd18bad1a6eb998aaa69d33b9abe611917#843c8ebd18bad1a6eb998aaa69d33b9abe611917"
+source = "git+https://github.com/HaulLogic/obd2-core?rev=42da8ccae96d0ea159f99d7764fbd02d32bbe37f#42da8ccae96d0ea159f99d7764fbd02d32bbe37f"
 dependencies = [
  "async-trait",
  "btleplug",

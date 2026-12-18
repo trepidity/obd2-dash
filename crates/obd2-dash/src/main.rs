@@ -152,7 +152,7 @@ fn pollable_pids() -> Vec<Pid> {
         .filter(|p| {
             // Skip bitmap/support PIDs and state PIDs
             let code = p.0;
-            !matches!(code, 0x00 | 0x01 | 0x03 | 0x1C | 0x20 | 0x40 | 0x60)
+            !matches!(code, 0x00 | 0x01 | 0x03 | 0x13 | 0x1C | 0x20 | 0x40 | 0x60)
         })
         .collect()
 }

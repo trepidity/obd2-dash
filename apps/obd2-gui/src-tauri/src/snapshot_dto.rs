@@ -6,6 +6,7 @@
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use obd2_core::protocol::{enhanced::Value, pid::Pid};
 use obd2_dash::mode_runner::{
     CapabilityPersistence, CapabilityVerification, DiagnosticDtc, DiagnosticDtcOrigin, ModeState,
     RunnerSnapshot, VinSource,
@@ -62,6 +63,8 @@ pub struct SignalSnapshot {
     pub module: String,
     pub unit: String,
     pub value: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_value: Option<String>,
     pub state: String,
     pub confidence: String,
     pub provenance: Vec<String>,
@@ -253,6 +256,11 @@ impl From<&RunnerSnapshot> for DiagnosticSnapshot {
             .iter()
             .map(|(key, value)| profile_or_standard_signal(snapshot, key, *value))
             .collect::<Vec<_>>();
+        for (&code, value) in snapshot.structured_pids.iter() {
+            if let Some(text) = status_text(Pid(code), value) {
+                signals.push(standard_signal(&format!("01{code:02X}"), None, Some(text)));
+            }
+        }
         append_profile_derived_signals(snapshot, &mut signals);
         if !telemetry_fresh {
             mark_signals_cached(&mut signals);
@@ -326,6 +334,7 @@ impl From<&RunnerSnapshot> for DiagnosticSnapshot {
                     value: capability_label(snapshot),
                     state: capability_status(snapshot).to_string(),
                 },
+                mil_status(snapshot, telemetry_fresh),
             ],
             alerts,
             dtc_scan_complete: snapshot.diagnostic.completed
@@ -482,7 +491,58 @@ fn dtc_snapshot(dtc: &DiagnosticDtc) -> DtcSnapshot {
     }
 }
 
-fn standard_signal(key: &str, value: f64) -> SignalSnapshot {
+fn mil_status(snapshot: &RunnerSnapshot, fresh: bool) -> StatusValue {
+    let mil = snapshot
+        .structured_pids
+        .get(&Pid::MONITOR_STATUS.0)
+        .and_then(|v| v.as_bitfield().ok())
+        .and_then(|bits| bits.flags.iter().find(|(label, _)| label == "MIL"));
+    let (value, state) = match mil {
+        Some((_, true)) if fresh => ("On", "warn"),
+        Some((_, false)) if fresh => ("Off", "ok"),
+        _ => ("--", "muted"),
+    };
+    StatusValue {
+        label: "MIL".into(),
+        value: value.into(),
+        state: state.into(),
+    }
+}
+
+fn status_text(pid: Pid, value: &Value) -> Option<String> {
+    match value {
+        Value::State(label) => Some(label.clone()),
+        Value::Bitfield(bits) if pid == Pid::MONITOR_STATUS => {
+            // The monitor count is not a completed fault scan.
+            let (_, on) = bits.flags.iter().find(|(name, _)| name == "MIL")?;
+            let count = bits
+                .flags
+                .iter()
+                .find(|(name, _)| name.ends_with(" DTCs"))?;
+            Some(format!(
+                "MIL {} · {}",
+                if *on { "on" } else { "off" },
+                count.0
+            ))
+        }
+        Value::Bitfield(bits) => {
+            let labels = bits
+                .flags
+                .iter()
+                .filter(|(_, on)| *on)
+                .map(|(label, _)| label.as_str())
+                .collect::<Vec<_>>();
+            Some(if labels.is_empty() {
+                "None reported".into()
+            } else {
+                labels.join(", ")
+            })
+        }
+        _ => None,
+    }
+}
+
+fn standard_signal(key: &str, value: Option<f64>, text_value: Option<String>) -> SignalSnapshot {
     let (label, unit) = match key {
         "010C" => ("Engine RPM", "rpm"),
         "010D" => ("Vehicle speed", "mph"),
@@ -491,16 +551,27 @@ fn standard_signal(key: &str, value: f64) -> SignalSnapshot {
         "010F" => ("Intake air temperature", "F"),
         "0110" => ("Mass air flow", "g/s"),
         "0142" => ("Control module voltage", "V"),
-        _ => ("OBD-II signal", ""),
+        _ => match key
+            .strip_prefix("01")
+            .and_then(|code| u8::from_str_radix(code, 16).ok())
+            .map(Pid)
+        {
+            Some(pid) => (
+                pid.name(),
+                if text_value.is_some() { "" } else { pid.unit() },
+            ),
+            None => (key, ""),
+        },
     };
-    let value = display_value(key, value);
+    let value = value.map(|number| display_value(key, number));
     SignalSnapshot {
         key: key.to_string(),
         label: label.to_string(),
         category: "Powertrain".to_string(),
         module: "broadcast".to_string(),
         unit: unit.to_string(),
-        value: Some(value),
+        value,
+        text_value,
         state: "ok".to_string(),
         confidence: "LiveObserved".to_string(),
         provenance: vec!["shared mode runner".to_string()],
@@ -518,12 +589,12 @@ fn standard_signal(key: &str, value: f64) -> SignalSnapshot {
 
 fn profile_or_standard_signal(snapshot: &RunnerSnapshot, key: &str, value: f64) -> SignalSnapshot {
     let Some(profile) = snapshot.selected_profile.and_then(builtin_profile) else {
-        return standard_signal(key, value);
+        return standard_signal(key, Some(value), None);
     };
     let Some(display) = profile.signal_display().iter().find(|display| {
         matches!(display.source, SignalDisplaySource::ProfileSignal(profile_key) if profile_key == key)
     }) else {
-        return standard_signal(key, value);
+        return standard_signal(key, Some(value), None);
     };
     SignalSnapshot {
         key: key.to_string(),
@@ -532,6 +603,7 @@ fn profile_or_standard_signal(snapshot: &RunnerSnapshot, key: &str, value: f64) 
         module: "ecm".to_string(),
         unit: display.unit.to_string(),
         value: Some(value),
+        text_value: None,
         state: "ok".to_string(),
         confidence: "LiveObserved".to_string(),
         provenance: vec!["confirmed profile runtime".to_string()],
@@ -548,7 +620,10 @@ fn profile_or_standard_signal(snapshot: &RunnerSnapshot, key: &str, value: f64) 
 }
 
 fn mark_signals_cached(signals: &mut [SignalSnapshot]) {
-    for signal in signals.iter_mut().filter(|signal| signal.value.is_some()) {
+    for signal in signals
+        .iter_mut()
+        .filter(|signal| signal.value.is_some() || signal.text_value.is_some())
+    {
         signal.state = "cached".to_string();
         if !signal
             .provenance
@@ -603,6 +678,7 @@ fn append_profile_derived_signals(snapshot: &RunnerSnapshot, signals: &mut Vec<S
             module: "derived".to_string(),
             unit: display.unit.to_string(),
             value: Some(value),
+            text_value: None,
             state: state.to_string(),
             confidence: "LiveObserved".to_string(),
             provenance: vec!["derived from confirmed profile runtime".to_string()],

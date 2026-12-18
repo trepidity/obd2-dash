@@ -176,6 +176,8 @@ pub struct RunnerSnapshot {
     /// Adapter-reported supply voltage from `ATRV`, not SAE PID 01 42.
     pub adapter_voltage: Option<f64>,
     pub signals: Arc<BTreeMap<String, f64>>,
+    /// Mode 01 bitfields and states are not numeric gauges or recording frames.
+    pub structured_pids: Arc<BTreeMap<u8, Arc<obd2_core::protocol::enhanced::Value>>>,
     pub diagnostic: Arc<DiagnosticResult>,
     pub sample_at: Option<Instant>,
 }
@@ -195,6 +197,7 @@ impl RunnerSnapshot {
             profile_manually_confirmed: false,
             adapter_voltage: None,
             signals: Arc::new(BTreeMap::new()),
+            structured_pids: Arc::default(),
             diagnostic: Arc::new(DiagnosticResult::default()),
             sample_at: None,
         }

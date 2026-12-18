@@ -93,6 +93,7 @@ export interface SignalSnapshot {
   category: SignalCategory;
   module: string;
   unit: string;
+  text_value?: string;
   value: number | null;
   state: SignalRuntimeState;
   confidence: Confidence;
